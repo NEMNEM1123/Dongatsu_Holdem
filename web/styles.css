@@ -234,3 +234,19 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 1ms !important; animation-delay: 0ms !important; transition: none !important; }
 }
+
+/* ───────── 기록·리더보드 ───────── */
+.balance { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.ranks { list-style: none; margin: 0; padding: 0; }
+.ranks li { display: grid; grid-template-columns: 28px 1fr auto; gap: 8px; padding: 7px 0; border-top: 1px solid var(--line); }
+.ranks li:first-child { border-top: 0; }
+.stats { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 12px; }
+.stat { display: flex; flex-direction: column; }
+.stat strong { font-size: 18px; }
+.hand-row { border-top: 1px solid var(--line); padding-top: 8px; display: flex; flex-direction: column; gap: 8px; }
+.hand-row > button { display: grid; grid-template-columns: 1fr auto auto; gap: 10px; align-items: center; text-align: left; background: transparent; }
+.replay { list-style: none; margin: 0; padding: 0; font-size: 14px; display: flex; flex-direction: column; gap: 3px; }
+.replay .street { margin-top: 8px; font-weight: 700; }
+.replay .win { margin-top: 6px; color: var(--accent); font-weight: 700; }
+.mini-cards { display: inline-flex; gap: 3px; margin-left: 8px; vertical-align: middle; }
+.card.mini { --card-w: 28px; --card-h: 38px; border-radius: 4px; }

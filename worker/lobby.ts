@@ -1,7 +1,18 @@
 import { DurableObject } from "cloudflare:workers";
-import { DIFFICULTIES, type Difficulty, type MeInfo, type QueueServerMessage, type TableMode } from "../shared/protocol.ts";
-import { AUTH, BOT, CHIPS, MATCH, MAX_SEATS, MIN_CLIENT_VERSION, buyinRange, isLevel } from "../shared/rules.ts";
+import {
+  DIFFICULTIES,
+  type AdminOverview,
+  type Difficulty,
+  type HandDetail,
+  type Leaderboard,
+  type MeInfo,
+  type MyRecords,
+  type QueueServerMessage,
+  type TableMode,
+} from "../shared/protocol.ts";
+import { AUTH, BOT, CHIPS, MATCH, MAX_SEATS, MIN_CLIENT_VERSION, RECORDS, buyinRange, isLevel } from "../shared/rules.ts";
 import { hashPassword, randomHex, safeEqual, sha256Hex } from "./crypto.ts";
+import { Records, dayOf, nextMidnight } from "./records.ts";
 import type { HandReport } from "./room.ts";
 import type { SeatRequest } from "./table.ts";
 
@@ -19,6 +30,8 @@ type UserRow = {
   iterations: number;
   balance: number;
   is_admin: number;
+  daily_day: string | null;
+  broke_since: number | null;
 };
 
 type SeatRow = { seat_id: string; user_id: number; table_id: string; mode: TableMode; level: number; chips: number };
@@ -35,6 +48,7 @@ export class Lobby extends DurableObject<Env> {
   private sql: SqlStorage;
   /** 매칭은 한 번에 하나씩 처리해야 같은 사람·자리가 두 번 배정되지 않는다 */
   private matching: Promise<void> = Promise.resolve();
+  private records: Records;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -49,7 +63,9 @@ export class Lobby extends DurableObject<Env> {
         iterations INTEGER NOT NULL,
         balance INTEGER NOT NULL CHECK (balance >= 0),
         is_admin INTEGER NOT NULL DEFAULT 0,
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        daily_day TEXT,
+        broke_since INTEGER
       );
       CREATE TABLE IF NOT EXISTS sessions (
         token_hash TEXT PRIMARY KEY,
@@ -87,6 +103,11 @@ export class Lobby extends DurableObject<Env> {
         locked_until INTEGER NOT NULL
       );
     `);
+    this.records = new Records(this.sql);
+  }
+
+  private get maintenance(): boolean {
+    return this.records.get("maintenance") === "1";
   }
 
   private one<T extends Record<string, SqlStorageValue>>(query: string, ...args: unknown[]): T | null {
@@ -131,6 +152,7 @@ export class Lobby extends DurableObject<Env> {
   }
 
   async register(nickname: unknown, password: unknown): Promise<Result<{ token: string }>> {
+    this.records.countRequests(1, 1);
     if (typeof nickname !== "string" || !AUTH.nicknamePattern.test(nickname)) {
       return fail(400, "닉네임은 2~12자의 한글·영문·숫자·_ 만 가능합니다");
     }
@@ -160,10 +182,12 @@ export class Lobby extends DurableObject<Env> {
       this.moveChips(id, CHIPS.start, "signup");
       return id;
     });
+    await this.leaderboardChanged();
     return ok({ token: await this.createSession(userId) });
   }
 
   async login(nickname: unknown, password: unknown): Promise<Result<{ token: string }>> {
+    this.records.countRequests(1, 1);
     const wrong = "닉네임 또는 비밀번호가 맞지 않습니다";
     if (typeof nickname !== "string" || typeof password !== "string" || password.length > AUTH.passwordMax) {
       return fail(401, wrong);
@@ -201,6 +225,7 @@ export class Lobby extends DurableObject<Env> {
   }
 
   async authenticate(token: string): Promise<AuthUser | null> {
+    this.records.countRequests(1, 2);
     const row = this.one<UserRow>(
       `SELECT users.* FROM sessions JOIN users ON users.id = sessions.user_id
        WHERE token_hash = ? AND expires_at > ?`,
@@ -212,10 +237,15 @@ export class Lobby extends DurableObject<Env> {
 
   // ───────── 내 정보 ─────────
 
-  me(userId: number): MeInfo {
+  async me(userId: number): Promise<MeInfo> {
+    if (this.refreshBroke(userId)) await this.leaderboardChanged();
     const user = this.user(userId)!;
     const seat = this.seatOf(userId);
     return {
+      maintenance: this.maintenance,
+      dailyAvailable: user.daily_day !== dayOf(Date.now()),
+      restoreAt: user.broke_since === null ? null : user.broke_since + CHIPS.restoreAfterMs,
+      serverNow: Date.now(),
       id: user.id,
       nickname: user.nickname,
       balance: user.balance,
@@ -223,6 +253,159 @@ export class Lobby extends DurableObject<Env> {
       minClientVersion: MIN_CLIENT_VERSION,
       seat: seat ? { tableId: seat.table_id, mode: seat.mode, level: seat.level, chips: seat.chips } : null,
     };
+  }
+
+  /**
+   * 총 칩이 바닥난 시각을 기록하고, 시간이 지났으면 최소 칩을 채운다.
+   * 칩을 채웠으면 true.
+   */
+  private refreshBroke(userId: number): boolean {
+    const user = this.user(userId)!;
+    const total = user.balance + (this.seatOf(userId)?.chips ?? 0);
+    if (total >= CHIPS.brokeBelow) {
+      if (user.broke_since !== null) this.sql.exec("UPDATE users SET broke_since = NULL WHERE id = ?", userId);
+      return false;
+    }
+    if (this.seatOf(userId)) return false;
+    if (user.broke_since === null) {
+      this.sql.exec("UPDATE users SET broke_since = ? WHERE id = ?", Date.now(), userId);
+      return false;
+    }
+    if (Date.now() < user.broke_since + CHIPS.restoreAfterMs) return false;
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec("UPDATE users SET broke_since = NULL WHERE id = ?", userId);
+      this.moveChips(userId, CHIPS.restoreTo - user.balance, "restore");
+    });
+    return true;
+  }
+
+  async claimDaily(userId: number): Promise<Result<{ amount: number }>> {
+    const today = dayOf(Date.now());
+    const claimed = this.ctx.storage.transactionSync(() => {
+      const row = this.one(
+        "UPDATE users SET daily_day = ? WHERE id = ? AND (daily_day IS NULL OR daily_day <> ?) RETURNING id",
+        today, userId, today,
+      );
+      if (row) this.moveChips(userId, CHIPS.daily, "daily");
+      return row !== null;
+    });
+    if (!claimed) return fail(409, "오늘 출석 칩은 이미 받았습니다");
+    this.refreshBroke(userId);
+    await this.leaderboardChanged();
+    return ok({ amount: CHIPS.daily });
+  }
+
+  // ───────── 기록·리더보드 ─────────
+
+  myRecords(userId: number): MyRecords {
+    return this.records.mine(userId, Date.now());
+  }
+
+  handDetail(userId: number, key: string): HandDetail | null {
+    return this.records.hand(userId, key);
+  }
+
+  leaderboard(): Leaderboard {
+    return this.records.leaderboard();
+  }
+
+  /** 바뀐 것이 있으면 마지막 계산에서 1분 뒤(이미 지났으면 곧바로)에 다시 계산한다 */
+  private async leaderboardChanged(): Promise<void> {
+    const due = Math.max(Date.now() + 1_000, this.records.leaderboard().computedAt + RECORDS.leaderboardIntervalMs);
+    const current = await this.ctx.storage.getAlarm();
+    if (current === null || current > due) await this.ctx.storage.setAlarm(due);
+  }
+
+  async alarm(): Promise<void> {
+    const now = Date.now();
+    this.records.countRequests(0, 1);
+    this.records.prune(now);
+    this.records.computeLeaderboard(now);
+    // 변화가 없으면 날짜가 바뀔 때(오늘·이번 주 순위 초기화)만 깨어난다
+    await this.ctx.storage.setAlarm(nextMidnight(now) + 1_000);
+  }
+
+  // ───────── 관리자 ─────────
+
+  async claimAdmin(userId: number, key: unknown): Promise<Result<null>> {
+    const secret = (this.env as Env & { ADMIN_KEY?: string }).ADMIN_KEY;
+    if (!secret || secret.length < 12) return fail(403, "관리자 키가 설정되지 않았습니다 (12자 이상)");
+    const lockKey = `#admin:${userId}`;
+    const failures = this.one<{ count: number; locked_until: number }>(
+      "SELECT count, locked_until FROM login_failures WHERE nick_key = ?", lockKey,
+    );
+    if (failures && failures.locked_until > Date.now()) return fail(429, "잠시 후 다시 시도하세요");
+    const count = (failures?.count ?? 0) + 1;
+    const lock = count >= AUTH.loginMaxFailures;
+    this.sql.exec(
+      "INSERT OR REPLACE INTO login_failures (nick_key, count, locked_until) VALUES (?, ?, ?)",
+      lockKey, lock ? 0 : count, lock ? Date.now() + AUTH.loginLockMs : 0,
+    );
+    const matches = typeof key === "string" && safeEqual(await sha256Hex(key), await sha256Hex(secret));
+    if (!matches) return fail(403, "관리자 키가 맞지 않습니다");
+    this.sql.exec("DELETE FROM login_failures WHERE nick_key = ?", lockKey);
+    this.sql.exec("UPDATE users SET is_admin = 1 WHERE id = ?", userId);
+    return ok(null);
+  }
+
+  private allTables() {
+    return this.sql
+      .exec<{ table_id: string; mode: TableMode; level: number }>("SELECT table_id, mode, level FROM tables ORDER BY created_at")
+      .toArray();
+  }
+
+  async adminOverview(): Promise<AdminOverview> {
+    const tables = await Promise.all(
+      this.allTables().map(async (t) => {
+        const summary = await this.table(t.table_id).summary();
+        return { tableId: t.table_id, mode: t.mode, level: t.level, players: summary?.players ?? [], handNo: summary?.handNo ?? 0 };
+      }),
+    );
+    return {
+      maintenance: this.maintenance,
+      users: this.one<{ n: number }>("SELECT COUNT(*) AS n FROM users")!.n,
+      usage: this.records.usageToday(),
+      tables,
+    };
+  }
+
+  async adminAdjustChips(nickname: unknown, delta: unknown): Promise<Result<{ balance: number }>> {
+    if (typeof nickname !== "string" || !Number.isSafeInteger(delta) || delta === 0 || Math.abs(delta as number) > 1e9) {
+      return fail(400, "닉네임과 0이 아닌 정수 금액이 필요합니다");
+    }
+    const user = this.one<UserRow>("SELECT * FROM users WHERE nick_key = ?", nickname.toLowerCase());
+    if (!user) return fail(404, "없는 사용자입니다");
+    if (user.balance + (delta as number) < 0) return fail(409, `잔고(${user.balance})보다 많이 뺄 수 없습니다`);
+    this.ctx.storage.transactionSync(() => this.moveChips(user.id, delta as number, "admin"));
+    this.refreshBroke(user.id);
+    await this.leaderboardChanged();
+    return ok({ balance: this.user(user.id)!.balance });
+  }
+
+  private async shutTable(tableId: string, reason: "closed" | "maintenance", immediate: boolean): Promise<void> {
+    // 테이블에 상태가 없으면(비정상) 기록된 칩을 돌려주고 정리한다
+    if (!(await this.table(tableId).close(reason, immediate))) await this.tableClosed(tableId, 0);
+  }
+
+  async adminCloseTable(tableId: unknown): Promise<Result<null>> {
+    if (typeof tableId !== "string" || !this.one("SELECT 1 AS x FROM tables WHERE table_id = ?", tableId)) {
+      return fail(404, "없는 테이블입니다");
+    }
+    await this.shutTable(tableId, "closed", true);
+    return ok(null);
+  }
+
+  /** 점검을 켜면 새 게임을 막고, 진행 중인 테이블은 이번 핸드가 끝나면 닫는다 */
+  async adminSetMaintenance(on: unknown): Promise<Result<null>> {
+    if (typeof on !== "boolean") return fail(400, "on 값이 필요합니다");
+    this.records.set("maintenance", on ? "1" : "0");
+    if (on) {
+      for (const ws of this.queueSockets()) this.dismiss(ws, { t: "error", message: "서버 점검 중입니다" });
+      await this.lock(async () => {
+        for (const t of this.allTables()) await this.shutTable(t.table_id, "maintenance", false);
+      });
+    }
+    return ok(null);
   }
 
   // ───────── 테이블과 칩 이동 ─────────
@@ -236,6 +419,7 @@ export class Lobby extends DurableObject<Env> {
   }
 
   private buyinProblem(userId: number, level: number, buyin: number): string | null {
+    if (this.maintenance && !this.user(userId)!.is_admin) return "서버 점검 중입니다";
     const range = buyinRange(level);
     if (!Number.isInteger(buyin) || buyin < range.min || buyin > range.max) {
       return `바이인은 ${range.min}~${range.max} 사이여야 합니다`;
@@ -260,23 +444,35 @@ export class Lobby extends DurableObject<Env> {
   }
 
   /** 테이블에서 잔고로. 착석 기록이 있을 때만 지급하므로 여러 번 불려도 한 번만 지급한다. */
-  cashOut(seatId: string, chips: number): void {
-    this.ctx.storage.transactionSync(() => {
+  async cashOut(seatId: string, chips: number): Promise<void> {
+    const userId = this.ctx.storage.transactionSync(() => {
       const seat = this.one<SeatRow>("DELETE FROM seats WHERE seat_id = ? RETURNING *", seatId);
       if (seat) this.moveChips(seat.user_id, chips, "cashout", seat.table_id);
+      return seat?.user_id;
     });
+    if (userId === undefined) return;
+    this.refreshBroke(userId);
+    await this.leaderboardChanged();
   }
 
-  reportHand(report: HandReport, _requests: number): void {
-    for (const player of report.players) {
-      this.sql.exec("UPDATE seats SET chips = ? WHERE seat_id = ?", player.stack, player.seatId);
-    }
+  async reportHand(report: HandReport, requests: number): Promise<void> {
+    const added = this.ctx.storage.transactionSync(() => {
+      if (!this.records.addHand(report)) return false;
+      for (const player of report.players) {
+        this.sql.exec("UPDATE seats SET chips = ? WHERE seat_id = ?", player.stack, player.seatId);
+      }
+      return true;
+    });
+    if (!added) return;
+    this.records.countRequests(0, requests + 1);
+    await this.leaderboardChanged();
   }
 
-  tableClosed(tableId: string, _requests: number): void {
+  async tableClosed(tableId: string, requests: number): Promise<void> {
+    this.records.countRequests(0, requests + 1);
     // 정상 종료라면 남은 착석 기록이 없다. 남아 있으면 마지막으로 알려진 칩을 돌려준다.
     for (const seat of this.sql.exec<SeatRow>("SELECT * FROM seats WHERE table_id = ?", tableId).toArray()) {
-      this.cashOut(seat.seat_id, seat.chips);
+      await this.cashOut(seat.seat_id, seat.chips);
     }
     this.sql.exec("DELETE FROM tables WHERE table_id = ?", tableId);
   }
@@ -296,7 +492,7 @@ export class Lobby extends DurableObject<Env> {
         throw new Error("테이블 생성 실패");
       }
     } catch (error) {
-      for (const human of humans) this.cashOut(human.seatId, human.chips);
+      for (const human of humans) await this.cashOut(human.seatId, human.chips);
       this.sql.exec("DELETE FROM tables WHERE table_id = ?", tableId);
       throw error;
     }
@@ -454,7 +650,7 @@ export class Lobby extends DurableObject<Env> {
           this.dismiss(ws, { t: "matched", tableId: table_id });
           break;
         }
-        this.cashOut(request.seatId, request.chips);
+        await this.cashOut(request.seatId, request.chips);
       }
     }
 

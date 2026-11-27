@@ -53,6 +53,9 @@ function respond<T>(result: Result<T>, headers?: (value: T) => Record<string, st
   return json({ ok: true }, 200, headers?.(result.value));
 }
 
+const valueOf = <T>(result: Result<T>): Response =>
+  result.ok ? json(result.value) : errorJson(result.status, result.error);
+
 async function handleApi(request: Request, env: Env, url: URL): Promise<Response> {
   const lobby = lobbyStub(env);
   const route = `${request.method} ${url.pathname}`;
@@ -78,9 +81,28 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
   if (!user) return errorJson(401, "로그인이 필요합니다");
 
   if (route === "GET /api/me") return json(await lobby.me(user.id));
-  if (route === "POST /api/table/ai") {
-    const result = await lobby.startAi(user.id, await readBody(request));
-    return result.ok ? json(result.value) : errorJson(result.status, result.error);
+  if (route === "POST /api/table/ai") return valueOf(await lobby.startAi(user.id, await readBody(request)));
+  if (route === "POST /api/daily") return valueOf(await lobby.claimDaily(user.id));
+  if (route === "GET /api/leaderboard") return json(await lobby.leaderboard());
+  if (route === "GET /api/records") return json(await lobby.myRecords(user.id));
+  if (route === "GET /api/hand") {
+    const hand = await lobby.handDetail(user.id, url.searchParams.get("key") ?? "");
+    return hand ? json(hand) : errorJson(404, "기록이 없습니다");
+  }
+  if (route === "POST /api/admin/claim") {
+    const { key } = await readBody(request);
+    return valueOf(await lobby.claimAdmin(user.id, key));
+  }
+
+  if (url.pathname.startsWith("/api/admin/")) {
+    if (!user.isAdmin) return errorJson(403, "관리자만 가능합니다");
+    if (route === "GET /api/admin/overview") return json(await lobby.adminOverview());
+    if (request.method === "POST") {
+      const body = await readBody(request);
+      if (url.pathname === "/api/admin/chips") return valueOf(await lobby.adminAdjustChips(body.nickname, body.delta));
+      if (url.pathname === "/api/admin/close") return valueOf(await lobby.adminCloseTable(body.tableId));
+      if (url.pathname === "/api/admin/maintenance") return valueOf(await lobby.adminSetMaintenance(body.on));
+    }
   }
 
   return errorJson(404, "없는 API입니다");

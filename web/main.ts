@@ -3,12 +3,14 @@ import { ApiError } from "./api.ts";
 import { go, type View } from "./app.ts";
 import { applyDeckSetting } from "./cards.ts";
 import { h, toast } from "./dom.ts";
+import { adminView } from "./views/admin.ts";
 import { authView } from "./views/auth.ts";
 import { lobbyView } from "./views/lobby.ts";
+import { recordsView } from "./views/records.ts";
 import { tableView } from "./views/table.ts";
 
 const root = document.getElementById("app")!;
-const routes: Record<string, View> = { "": lobbyView, login: authView, table: tableView };
+const routes: Record<string, View> = { "": lobbyView, login: authView, table: tableView, records: recordsView, admin: adminView };
 
 let cleanup: (() => void) | void;
 let navigation = 0;

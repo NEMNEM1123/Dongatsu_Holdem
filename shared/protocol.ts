@@ -13,8 +13,70 @@ export interface MeInfo {
   balance: number;
   isAdmin: boolean;
   minClientVersion: number;
+  maintenance: boolean;
+  /** 오늘 출석 칩을 아직 안 받음 */
+  dailyAvailable: boolean;
+  /** 칩이 바닥난 경우 복구되는 시각 */
+  restoreAt: number | null;
+  /** 시계 차이 보정용 */
+  serverNow: number;
   /** 앉아 있는 테이블 */
   seat: { tableId: string; mode: TableMode; level: number; chips: number } | null;
+}
+
+// ───────── 기록·리더보드·관리 ─────────
+
+export interface RankRow {
+  nickname: string;
+  value: number;
+}
+
+export interface Leaderboard {
+  computedAt: number;
+  /** 보유 칩 = 잔고 + 테이블 위 칩 */
+  chips: RankRow[];
+  /** 기간별 순수익 */
+  today: RankRow[];
+  week: RankRow[];
+  all: RankRow[];
+}
+
+export interface MyRecords {
+  hands: number;
+  wins: number;
+  bestPot: number;
+  bestHand: string | null;
+  profit: { today: number; week: number; all: number };
+  recent: {
+    key: string;
+    mode: TableMode;
+    level: number;
+    net: number;
+    potWon: number;
+    handName: string | null;
+    endedAt: number;
+  }[];
+}
+
+/** 다시 보기. 행동 순서와 공개된 카드만 담는다 */
+export interface HandDetail {
+  endedAt: number;
+  blinds: { sb: number; bb: number };
+  button: number;
+  seats: { seat: number; name: string; stack: number }[];
+  events: HandEvent[];
+}
+
+export interface UsageEstimate {
+  worker: number;
+  durable: number;
+}
+
+export interface AdminOverview {
+  maintenance: boolean;
+  users: number;
+  usage: UsageEstimate;
+  tables: { tableId: string; mode: TableMode; level: number; players: string[]; handNo: number }[];
 }
 
 // ───────── 테이블 ─────────

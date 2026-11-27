@@ -1,10 +1,11 @@
-import type { Difficulty, MeInfo, QueueServerMessage, TableMode } from "../../shared/protocol.ts";
-import { BLIND_LEVELS, BOT, MATCH, buyinRange } from "../../shared/rules.ts";
+import type { Difficulty, Leaderboard, MeInfo, QueueServerMessage, TableMode } from "../../shared/protocol.ts";
+import { BLIND_LEVELS, BOT, CHIPS, MATCH, buyinRange } from "../../shared/rules.ts";
 import { api } from "../api.ts";
 import { checkVersion, go, type View } from "../app.ts";
 import { toggleFourColor } from "../cards.ts";
 import { chips, h, toast } from "../dom.ts";
 import { openChannel, type Channel } from "../socket.ts";
+import { rankList } from "./records.ts";
 
 const PREFS_KEY = "lobbyPrefs";
 
@@ -53,6 +54,39 @@ function segmented<T extends string | number>(
 export const lobbyView: View = async (root) => {
   let me = await api<MeInfo>("me");
   checkVersion(me.minClientVersion);
+  let board: Leaderboard | null = null;
+  let clockOffset = me.serverNow - Date.now();
+  const restoreText = h("p", { class: "muted small" });
+  let restoring = false;
+
+  const refreshMe = async () => {
+    me = await api<MeInfo>("me");
+    clockOffset = me.serverNow - Date.now();
+    render();
+  };
+
+  const paintRestore = () => {
+    if (me.restoreAt === null) return;
+    const left = Math.ceil((me.restoreAt - Date.now() - clockOffset) / 1000);
+    restoreText.textContent =
+      left > 0
+        ? `칩이 바닥났습니다. ${Math.floor(left / 60)}분 ${left % 60}초 뒤 ${chips(CHIPS.restoreTo)}칩으로 복구됩니다.`
+        : "칩을 복구하는 중…";
+    if (left <= 0 && !restoring) {
+      restoring = true;
+      void refreshMe().catch(() => {}).finally(() => (restoring = false));
+    }
+  };
+
+  const claimDaily = async () => {
+    try {
+      const { amount } = await api<{ amount: number }>("daily", {});
+      toast(`출석 칩 ${chips(amount)}을 받았습니다`);
+      await refreshMe();
+    } catch (error) {
+      toast((error as Error).message);
+    }
+  };
   const prefs = loadPrefs();
   let buyin = 0;
   let queue: Channel | null = null;
@@ -152,6 +186,15 @@ export const lobbyView: View = async (root) => {
         h("button", { class: "primary", text: "테이블로 돌아가기", onclick: () => go(`/table/${seat.tableId}`) }),
       );
     }
+    if (me.maintenance && !me.isAdmin) {
+      return h(
+        "section",
+        { class: "panel stack" },
+        h("h2", { text: "서버 점검 중입니다" }),
+        h("p", { class: "muted", text: "점검이 끝난 뒤에 새 게임을 시작할 수 있습니다." }),
+        h("button", { text: "다시 확인", onclick: () => void refreshMe() }),
+      );
+    }
     if (queue) {
       return h(
         "section",
@@ -237,6 +280,7 @@ export const lobbyView: View = async (root) => {
           h(
             "nav",
             {},
+            me.isAdmin && h("button", { class: "ghost", text: "관리자", onclick: () => go("/admin") }),
             h("button", { class: "ghost", text: "4색 덱", onclick: toggleFourColor }),
             h("button", {
               class: "ghost",
@@ -253,13 +297,34 @@ export const lobbyView: View = async (root) => {
           "section",
           { class: "panel balance" },
           h("div", {}, h("span", { class: "muted", text: me.nickname }), h("strong", { class: "num huge", text: chips(me.balance) })),
+          h("button", {
+            text: me.dailyAvailable ? `출석 +${chips(CHIPS.daily)}` : "출석 완료",
+            disabled: !me.dailyAvailable,
+            onclick: () => void claimDaily(),
+          }),
         ),
+        me.restoreAt !== null && restoreText,
+        me.maintenance && me.isAdmin && h("p", { class: "muted small", text: "점검 모드입니다. 관리자만 게임을 시작할 수 있습니다." }),
         playPanel(),
+        h(
+          "section",
+          { class: "panel stack" },
+          h("div", { class: "topbar" }, h("h2", { text: "보유 칩 순위" }), h("button", { class: "ghost", text: "기록·리더보드 →", onclick: () => go("/records") })),
+          board ? rankList(board.chips.slice(0, 5)) : h("p", { class: "muted", text: "불러오는 중…" }),
+        ),
       ),
     );
   };
 
   render();
+  paintRestore();
+  const restoreTimer = window.setInterval(paintRestore, 1000);
+  void api<Leaderboard>("leaderboard")
+    .then((value) => {
+      board = value;
+      render();
+    })
+    .catch(() => {});
 
   // 방금 테이블에서 나온 경우 칩 반환이 조금 늦을 수 있어 다시 확인한다
   let rechecks = 60;
@@ -276,6 +341,7 @@ export const lobbyView: View = async (root) => {
 
   return () => {
     disposed = true;
+    clearInterval(restoreTimer);
     clearTimeout(recheckTimer);
     stopQueue();
   };
