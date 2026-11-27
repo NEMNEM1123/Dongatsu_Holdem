@@ -2,7 +2,7 @@ import type { Difficulty, Leaderboard, MeInfo, QueueServerMessage, TableMode } f
 import { BLIND_LEVELS, BOT, CHIPS, MATCH, buyinRange } from "../../shared/rules.ts";
 import { api } from "../api.ts";
 import { checkVersion, go, type View } from "../app.ts";
-import { toggleFourColor } from "../cards.ts";
+import { deckToggle } from "../cards.ts";
 import { chips, h, toast } from "../dom.ts";
 import { openChannel, type Channel } from "../socket.ts";
 import { rankList } from "./records.ts";
@@ -27,7 +27,7 @@ const loadPrefs = (): Prefs => {
 
 function segmented<T extends string | number>(
   label: string,
-  options: { value: T; text: string }[],
+  options: { value: T; text: string; hint?: string }[],
   current: T,
   onPick: (value: T) => void,
 ): HTMLElement {
@@ -39,13 +39,17 @@ function segmented<T extends string | number>(
       "div",
       { class: "segmented", role: "group", "aria-label": label },
       options.map((o) =>
-        h("button", {
-          type: "button",
-          class: o.value === current ? "selected" : "",
-          "aria-pressed": String(o.value === current),
-          text: o.text,
-          onclick: () => onPick(o.value),
-        }),
+        h(
+          "button",
+          {
+            type: "button",
+            class: o.value === current ? "selected" : "",
+            "aria-pressed": String(o.value === current),
+            onclick: () => onPick(o.value),
+          },
+          o.text,
+          o.hint ? h("small", { text: o.hint }) : null,
+        ),
       ),
     ),
   );
@@ -221,8 +225,18 @@ export const lobbyView: View = async (root) => {
     return h(
       "section",
       { class: "panel stack" },
-      segmented<TableMode>("모드", [{ value: "ai", text: "AI 대전" }, { value: "match", text: "빠른 매칭" }], prefs.mode, (v) => set("mode", v)),
-      segmented("블라인드", BLIND_LEVELS.map((_, i) => ({ value: i, text: blindText(i) })), prefs.level, (v) => set("level", v)),
+      segmented<TableMode>(
+        "모드",
+        [{ value: "ai", text: "AI 대전", hint: "혼자 바로 시작" }, { value: "match", text: "빠른 매칭", hint: "다른 사람과 실시간" }],
+        prefs.mode,
+        (v) => set("mode", v),
+      ),
+      segmented(
+        "블라인드",
+        BLIND_LEVELS.map((_, i) => ({ value: i, text: blindText(i), hint: `바이인 ${chips(buyinRange(i).min)}~` })),
+        prefs.level,
+        (v) => set("level", v),
+      ),
       prefs.mode === "ai" &&
         segmented(
           "AI 인원",
@@ -281,7 +295,7 @@ export const lobbyView: View = async (root) => {
             "nav",
             {},
             me.isAdmin && h("button", { class: "ghost", text: "관리자", onclick: () => go("/admin") }),
-            h("button", { class: "ghost", text: "4색 덱", onclick: toggleFourColor }),
+            deckToggle(),
             h("button", {
               class: "ghost",
               text: "로그아웃",

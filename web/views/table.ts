@@ -1,10 +1,12 @@
 import type { Card } from "../../shared/cards.ts";
-import type { Action, ActionKind, LegalActions } from "../../shared/engine.ts";
+import type { Action, ActionKind, LegalActions, Street } from "../../shared/engine.ts";
+import { handName, scoreHand } from "../../shared/evaluator.ts";
 import type { ClientMessage, CloseReason, SeatView, ServerMessage, TableView } from "../../shared/protocol.ts";
-import { EMOTES, MAX_SEATS, TIMING } from "../../shared/rules.ts";
+import { BLIND_LEVELS, EMOTES, MAX_SEATS, TIMING } from "../../shared/rules.ts";
 import { checkVersion, go, showOverlay, type View } from "../app.ts";
-import { cardBack, cardEl, toggleFourColor } from "../cards.ts";
+import { cardBack, cardEl, deckToggle } from "../cards.ts";
 import { chips, h, toast } from "../dom.ts";
+import { createHandLog } from "../hand-log.ts";
 import { openChannel } from "../socket.ts";
 import { blindText } from "./lobby.ts";
 
@@ -19,6 +21,8 @@ const CLOSE_TEXT: Record<CloseReason, string> = {
   maintenance: "서버 점검으로 테이블이 종료됐습니다.",
   "not-seated": "이미 끝난 테이블입니다.",
 };
+
+const STREET_TEXT: Record<Exclude<Street, "complete">, string> = { preflop: "프리플랍", flop: "플랍", turn: "턴", river: "리버" };
 
 /** 올인으로 여러 장이 한 번에 깔릴 때 한 장씩 보이는 간격 */
 const DEAL_STAGGER_MS = 350;
@@ -60,6 +64,27 @@ export const tableView: View = (root, tableId) => {
     { class: "emote-bar", hidden: true },
     EMOTES.map((emoji, id) => h("button", { type: "button", text: emoji, onclick: () => send({ t: "emote", id }) })),
   );
+  const log = createHandLog();
+  /** 상단의 열고 닫는 버튼. 열려 있으면 눌린 모양이 된다. 패널은 한 번에 하나만 연다 */
+  const panels: { panel: HTMLElement; button: HTMLButtonElement }[] = [];
+  const panelToggle = (panel: HTMLElement, text: string, label: string): HTMLButtonElement => {
+    const button = h("button", {
+      type: "button",
+      class: "tool",
+      text,
+      "aria-label": label,
+      "aria-pressed": "false",
+      onclick: () => {
+        const open = panel.hidden;
+        for (const p of panels) {
+          p.panel.hidden = !(open && p.panel === panel);
+          p.button.setAttribute("aria-pressed", String(!p.panel.hidden));
+        }
+      },
+    });
+    panels.push({ panel, button });
+    return button;
+  };
 
   root.replaceChildren(
     h(
@@ -70,15 +95,11 @@ export const tableView: View = (root, tableId) => {
         { class: "topbar" },
         h("button", { class: "ghost", text: "나가기", onclick: () => leave() }),
         title,
-        h(
-          "nav",
-          {},
-          h("button", { class: "ghost", text: "4색", "aria-label": "4색 덱 전환", onclick: toggleFourColor }),
-          h("button", { class: "ghost", text: "🙂", "aria-label": "이모티콘", onclick: () => (emoteBar.hidden = !emoteBar.hidden) }),
-        ),
+        h("nav", {}, deckToggle(), panelToggle(log.element, "기록", "핸드 진행 기록"), panelToggle(emoteBar, "🙂", "이모티콘")),
       ),
       connection,
       emoteBar,
+      log.element,
       stage,
       notice,
       controls,
@@ -132,12 +153,15 @@ export const tableView: View = (root, tableId) => {
       s.connected ? "" : "offline",
     ];
     let label = "";
-    if (winAmount !== undefined) label = `+${chips(winAmount)}`;
-    else if (!s.connected) label = "연결 끊김";
-    else if (s.status === "sitout") label = "자리 비움";
-    else if (s.status === "allin") label = "올인";
-    else if (s.lastAction) label = ACTION_TEXT[s.lastAction.action];
-    else if (s.status === "waiting" && v.street !== "waiting") label = "다음 핸드부터";
+    /** 배지 모양을 정하는 종류 */
+    let kind = "";
+    if (winAmount !== undefined) [label, kind] = [`+${chips(winAmount)}`, "win"];
+    else if (!s.connected) [label, kind] = ["연결 끊김", "away"];
+    else if (s.status === "sitout") [label, kind] = ["자리 비움", "away"];
+    else if (s.status === "allin") [label, kind] = ["올인", "allin"];
+    else if (s.lastAction) [label, kind] = [ACTION_TEXT[s.lastAction.action], s.lastAction.action];
+    else if (s.status === "waiting" && v.street !== "waiting") [label, kind] = ["다음 핸드부터", "away"];
+    const bb = BLIND_LEVELS[v.level]!.bb;
 
     let hole: HTMLElement[] = [];
     if (s.cards) hole = s.cards.map((c) => cardEl(c, best.size ? (best.has(c) ? "best" : "dim") : ""));
@@ -152,8 +176,8 @@ export const tableView: View = (root, tableId) => {
         { class: "plate" },
         h("div", { class: "ring" }),
         h("div", { class: "name" }, v.button === s.seat ? h("span", { class: "dealer", text: "D", title: "딜러 버튼" }) : null, s.name, s.isBot ? h("span", { class: "tag", text: "AI" }) : null),
-        h("div", { class: "stack-chips num", text: chips(s.stack) }),
-        h("div", { class: "label", text: label }),
+        h("div", { class: "stack-chips num" }, chips(s.stack), h("small", { text: `${Math.floor(s.stack / bb)}BB` })),
+        h("div", { class: "label" }, label ? h("span", { class: `badge ${kind}`, text: label }) : null),
         handName && winAmount !== undefined ? h("div", { class: "hand-name", text: handName }) : null,
       ),
       s.bet > 0 ? h("div", { class: "bet num", text: chips(s.bet) }) : null,
@@ -191,7 +215,10 @@ export const tableView: View = (root, tableId) => {
 
   const paint = () => {
     const v = view!;
-    title.textContent = `${v.mode === "ai" ? "AI 대전" : "매칭 대전"} · ${blindText(v.level)}${v.handNo ? ` · #${v.handNo}` : ""}`;
+    title.replaceChildren(
+      h("strong", { text: v.mode === "ai" ? "AI 대전" : "매칭 대전" }),
+      h("span", { class: "num", text: `${blindText(v.level)}${v.handNo ? ` · #${v.handNo}` : ""}` }),
+    );
 
     // 새로 깔리는 카드에만 애니메이션
     const previous = lastBoard.handNo === v.handNo ? lastBoard.count : 0;
@@ -217,7 +244,10 @@ export const tableView: View = (root, tableId) => {
     }
     board.replaceChildren(...slots);
 
-    potMain.textContent = v.potTotal > 0 ? `팟 ${chips(v.potTotal)}` : "";
+    potMain.replaceChildren(
+      ...(v.street === "waiting" || v.street === "complete" ? [] : [h("span", { class: "street-tag", text: STREET_TEXT[v.street] })]),
+      ...(v.potTotal > 0 ? [h("span", { class: "pot-amount", text: `팟 ${chips(v.potTotal)}` })] : []),
+    );
     const shownPots = v.pots.length > 1 ? v.pots : (v.result?.pots.length ?? 0) > 1 ? v.result!.pots : [];
     potSide.replaceChildren(
       ...shownPots.map((p, i) => h("span", { class: "num", text: `${i === 0 ? "메인" : `사이드 ${i}`} ${chips(p.amount)}` })),
@@ -332,13 +362,20 @@ export const tableView: View = (root, tableId) => {
     controlsKey = key;
 
     if (legal) {
+      // 콜해서 본전이 되려면 필요한 승률 = 낼 칩 / 콜한 뒤의 팟
+      const odds = legal.canCheck ? 0 : Math.round((legal.callAmount / (v.potTotal + legal.callAmount)) * 100);
       const buttons = h(
         "div",
         { class: "action-row" },
-        h("button", { class: "action", text: "폴드", onclick: () => sendAction({ type: "fold" }) }),
+        h("button", { class: "action fold", text: "폴드", onclick: () => sendAction({ type: "fold" }) }),
         legal.canCheck
-          ? h("button", { class: "action", text: "체크", onclick: () => sendAction({ type: "check" }) })
-          : h("button", { class: "action", text: `콜 ${chips(legal.callAmount)}`, onclick: () => sendAction({ type: "call" }) }),
+          ? h("button", { class: "action call", text: "체크", onclick: () => sendAction({ type: "check" }) })
+          : h(
+              "button",
+              { class: "action call", onclick: () => sendAction({ type: "call" }) },
+              `콜 ${chips(legal.callAmount)}`,
+              h("small", { text: `필요 승률 약 ${odds}%` }),
+            ),
       );
       if (legal.canRaise) {
         const raise = raiseControls(legal);
@@ -372,6 +409,12 @@ export const tableView: View = (root, tableId) => {
     }
 
     const wanted: { key: string; build: () => HTMLElement }[] = [];
+    // 내 카드와 공개 카드로 지금 만들어진 족보
+    const me = v.seats.find((s) => s.seat === v.you.seat);
+    if (me?.cards && me.hasCards && !v.result) {
+      const name = handName(scoreHand([...me.cards, ...v.board]));
+      wanted.push({ key: `hand:${name}`, build: () => h("span", { class: "my-hand" }, "내 패 ", h("strong", { text: name })) });
+    }
     if (v.you.sittingOut) {
       wanted.push({ key: "sitin", build: () => h("button", { class: "primary", text: "자리 비움 중 · 복귀하기", onclick: () => send({ t: "sitin" }) }) });
     }
@@ -406,6 +449,7 @@ export const tableView: View = (root, tableId) => {
     controls.replaceChildren();
     notice.replaceChildren();
     connection.hidden = true;
+    for (const p of panels) p.panel.hidden = true;
     view = null;
     if (leaving) return go("/");
     overlay ??= showOverlay("게임 종료", CLOSE_TEXT[reason], "로비로", () => go("/"));
@@ -417,6 +461,7 @@ export const tableView: View = (root, tableId) => {
         checkVersion(m.minClientVersion);
         view = m.view;
         clockOffset = m.view.serverNow - Date.now();
+        log.add(m.view, m.events);
         paint();
       } else if (m.t === "emote") showEmote(m.seat, m.id);
       else if (m.t === "closed") finished(m.reason);
