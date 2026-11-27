@@ -1,6 +1,6 @@
 /** 핸드 기록, 개인 통계, 리더보드. Lobby의 SQLite를 사용한다. */
 import type { HandDetail, Leaderboard, MyRecords, RankRow, TableMode, UsageEstimate } from "../shared/protocol.ts";
-import { RECORDS } from "../shared/rules.ts";
+import { ADMIN, RECORDS } from "../shared/rules.ts";
 import type { HandReport } from "./room.ts";
 
 const DAY_MS = 24 * 60 * 60_000;
@@ -153,6 +153,7 @@ export class Records {
       .exec<{ nickname: string; value: number }>(
         `SELECT u.nickname, u.balance + COALESCE(s.chips, 0) AS value
          FROM users u LEFT JOIN seats s ON s.user_id = u.id
+         WHERE u.id NOT IN (SELECT user_id FROM bans)
          ORDER BY value DESC, u.id LIMIT ?`,
         RECORDS.leaderboardSize,
       )
@@ -161,7 +162,7 @@ export class Records {
       this.sql
         .exec<{ nickname: string; value: number }>(
           `SELECT u.nickname, SUM(d.net) AS value FROM daily_profit d JOIN users u ON u.id = d.user_id
-           WHERE d.day >= ? GROUP BY d.user_id ORDER BY value DESC, u.id LIMIT ?`,
+           WHERE d.day >= ? AND u.id NOT IN (SELECT user_id FROM bans) GROUP BY d.user_id ORDER BY value DESC, u.id LIMIT ?`,
           since, RECORDS.leaderboardSize,
         )
         .toArray();
@@ -178,6 +179,23 @@ export class Records {
   leaderboard(): Leaderboard {
     const saved = this.get("leaderboard");
     return saved ? (JSON.parse(saved) as Leaderboard) : { computedAt: 0, chips: [], today: [], week: [], all: [] };
+  }
+
+  /** 개인 기록을 지우고, 함께 플레이한 사람의 핸드 기록에 남은 이름은 가린다. transaction 안에서 부른다. */
+  deleteUser(userId: number, nickname: string): void {
+    const hands = this.sql
+      .exec<{ key: string; data: string }>(
+        "SELECT h.key, h.data FROM hands h JOIN hand_players p ON p.key = h.key WHERE p.user_id = ?", userId,
+      )
+      .toArray();
+    for (const hand of hands) {
+      const data = JSON.parse(hand.data) as Pick<HandDetail, "seats">;
+      for (const seat of data.seats) if (seat.name === nickname) seat.name = ADMIN.deletedName;
+      this.sql.exec("UPDATE hands SET data = ? WHERE key = ?", JSON.stringify(data), hand.key);
+    }
+    for (const table of ["hand_players", "user_stats", "daily_profit"]) {
+      this.sql.exec(`DELETE FROM ${table} WHERE user_id = ?`, userId);
+    }
   }
 
   prune(now: number): void {

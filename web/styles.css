@@ -72,6 +72,7 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
 .logo { font-size: 20px; white-space: nowrap; }
 .logo::before { content: ""; display: inline-block; width: 6px; height: 0.85em; margin-right: 8px; border-radius: 3px; background: var(--accent); vertical-align: -0.06em; }
 .lobby > .topbar { flex-wrap: wrap; }
+.lobby > .topbar nav button { white-space: nowrap; padding-inline: 8px; }
 
 .auth { max-width: 360px; padding-top: 12vh; text-align: center; }
 .auth .logo { font-size: 28px; }
@@ -84,6 +85,33 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
 .segmented button { flex: 1; min-width: 0; padding: 7px 2px; background: transparent; border-color: transparent; color: var(--muted); white-space: nowrap; }
 .segmented button.selected { background: var(--text); border-color: var(--text); color: var(--bg); font-weight: 700; }
 .segmented button small { display: block; font-size: 11px; font-weight: 400; line-height: 14px; opacity: 0.75; overflow: hidden; text-overflow: ellipsis; }
+
+/* ───────── 설정창 ───────── */
+.settings { text-align: left; max-height: calc(100dvh - 32px); overflow-y: auto; }
+.settings h2 { text-align: center; }
+.settings h3 { margin-top: 4px; font-size: 13px; color: var(--muted); }
+.setting { padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); }
+.setting-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.setting-volume { display: flex; align-items: center; gap: 10px; margin-top: 4px; }
+.setting-volume output { min-width: 28px; text-align: right; font-size: 13px; color: var(--muted); }
+.setting-volume input:disabled { opacity: 0.35; }
+.switch { min-width: 58px; min-height: 34px; padding: 4px 10px; font-size: 12px; font-weight: 800; border-radius: 999px; }
+.switch[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #1a1206; }
+.settings-button { font-size: 16px; line-height: 1; }
+
+/* ───────── 개발자 메뉴 ───────── */
+.user-row { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); }
+.user-row .user-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.user-row .user-head strong { overflow-wrap: anywhere; }
+.user-badge { padding: 0 7px; border: 1px solid var(--line); border-radius: 999px; font-size: 11px; line-height: 18px; color: var(--muted); }
+.user-badge.banned { border-color: #e06666; color: #ff9a9a; }
+.user-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.user-actions button { min-height: 36px; padding: 6px 12px; font-size: 13px; }
+button.danger { border-color: #7d3434; color: #ff9a9a; }
+.system-rows { margin: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); font-size: 13px; }
+.system-rows dt, .system-rows dd { margin: 0; padding: 7px 0; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.system-rows dt { padding-right: 12px; color: var(--muted); }
+.system-rows dd { text-align: right; }
 
 /* ───────── 방 목록 ───────── */
 .play { display: flex; flex-direction: column; gap: 14px; }
@@ -293,8 +321,7 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
   .board .card .index-suit { display: none; }
   .table-page .topbar { gap: 4px; padding: 4px; }
   .table-page .topbar > span { flex: 1 1 0; overflow: hidden; flex-direction: column; align-items: center; gap: 0; font-size: 12px; line-height: 16px; white-space: nowrap; }
-  .table-page .topbar .deck-name { display: none; }
-  .table-page .topbar .deck-toggle { gap: 4px; padding: 4px 5px; }
+  .table-page .topbar .deck-toggle { display: none; }
   .table-page .topbar > button { padding: 4px; }
   .tool { padding: 4px 7px; }
   .notice { gap: 6px; }

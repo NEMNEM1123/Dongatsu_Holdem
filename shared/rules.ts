@@ -87,6 +87,14 @@ export const BOT = {
 
 export const EMOTES = ["👍", "😂", "😮", "😭", "🔥", "🐷"] as const;
 
+export const ADMIN = {
+  /** 유저 검색 결과 수 */
+  userListLimit: 50,
+  banReasonMax: 100,
+  /** 삭제한 유저가 다른 사람의 핸드 기록에 남을 때의 이름 */
+  deletedName: "삭제된 유저",
+} as const;
+
 export const RECORDS = {
   /** 개인별로 보여주는 최근 핸드 수 */
   recentHands: 30,

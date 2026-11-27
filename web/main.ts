@@ -3,6 +3,7 @@ import { ApiError } from "./api.ts";
 import { go, type View } from "./app.ts";
 import { applyDeckSetting } from "./cards.ts";
 import { h, toast } from "./dom.ts";
+import { initSound } from "./sound.ts";
 import { adminView } from "./views/admin.ts";
 import { authView } from "./views/auth.ts";
 import { lobbyView } from "./views/lobby.ts";
@@ -35,5 +36,6 @@ async function route(): Promise<void> {
 }
 
 applyDeckSetting();
+initSound();
 window.addEventListener("hashchange", () => void route());
 void route();

@@ -79,6 +79,24 @@ export interface AdminOverview {
   tables: { tableId: string; mode: TableMode; level: number; players: string[]; handNo: number }[];
 }
 
+/** 개발자 메뉴의 유저 한 줄. 비밀번호 관련 값은 보내지 않는다 */
+export interface AdminUser {
+  id: number;
+  nickname: string;
+  balance: number;
+  /** 테이블에 앉아 있으면 테이블 위 칩 */
+  tableChips: number | null;
+  isAdmin: boolean;
+  /** 정지된 계정이면 사유(빈 문자열일 수 있음), 아니면 null */
+  banReason: string | null;
+  hands: number;
+  createdAt: number;
+}
+
+export interface SystemInfo {
+  sections: { title: string; rows: [string, string][] }[];
+}
+
 // ───────── 방 ─────────
 
 /** 로비의 방 목록 한 줄. 비밀번호는 있는지만 알린다 */
@@ -168,6 +186,7 @@ export type CloseReason =
   | "busted"
   | "closed"
   | "maintenance"
+  | "banned"
   | "not-seated";
 
 export type ClientMessage =

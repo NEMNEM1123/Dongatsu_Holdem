@@ -70,6 +70,14 @@ export class Table extends DurableObject<Env> {
     return true;
   }
 
+  /** 테이블이 없으면 false */
+  async kick(userId: number): Promise<boolean> {
+    if (!this.room) return false;
+    this.room.kick(userId);
+    await this.commit();
+    return true;
+  }
+
   async summary(): Promise<{ players: string[]; handNo: number } | null> {
     if (!this.room) return null;
     return { players: this.room.state.players.map((p) => p.name), handNo: this.room.state.handNo };

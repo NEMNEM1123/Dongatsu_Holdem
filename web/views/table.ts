@@ -7,7 +7,9 @@ import { checkVersion, go, showOverlay, type View } from "../app.ts";
 import { cardBack, cardEl, deckToggle } from "../cards.ts";
 import { chips, h, toast } from "../dom.ts";
 import { createHandLog } from "../hand-log.ts";
+import { settingsButton } from "../settings.ts";
 import { openChannel } from "../socket.ts";
+import { createTableSounds } from "../table-sounds.ts";
 import { blindText } from "./lobby.ts";
 
 const ACTION_TEXT: Record<ActionKind, string> = { fold: "폴드", check: "체크", call: "콜", bet: "벳", raise: "레이즈" };
@@ -19,6 +21,7 @@ const CLOSE_TEXT: Record<CloseReason, string> = {
   busted: "테이블 칩을 모두 잃었습니다.",
   closed: "테이블이 종료됐습니다.",
   maintenance: "서버 점검으로 테이블이 종료됐습니다.",
+  banned: "계정이 정지돼 테이블에서 나왔습니다.",
   "not-seated": "이미 끝난 테이블입니다.",
 };
 
@@ -65,6 +68,7 @@ export const tableView: View = (root, tableId) => {
     EMOTES.map((emoji, id) => h("button", { type: "button", text: emoji, onclick: () => send({ t: "emote", id }) })),
   );
   const log = createHandLog();
+  const sounds = createTableSounds(DEAL_STAGGER_MS / 1000);
   /** 상단의 열고 닫는 버튼. 열려 있으면 눌린 모양이 된다. 패널은 한 번에 하나만 연다 */
   const panels: { panel: HTMLElement; button: HTMLButtonElement }[] = [];
   const panelToggle = (panel: HTMLElement, text: string, label: string): HTMLButtonElement => {
@@ -95,7 +99,7 @@ export const tableView: View = (root, tableId) => {
         { class: "topbar" },
         h("button", { class: "ghost", text: "나가기", onclick: () => leave() }),
         title,
-        h("nav", {}, deckToggle(), panelToggle(log.element, "기록", "핸드 진행 기록"), panelToggle(emoteBar, "🙂", "이모티콘")),
+        h("nav", {}, deckToggle(), panelToggle(log.element, "기록", "핸드 진행 기록"), panelToggle(emoteBar, "🙂", "이모티콘"), settingsButton("tool")),
       ),
       connection,
       emoteBar,
@@ -444,6 +448,8 @@ export const tableView: View = (root, tableId) => {
       if (v.turn.seat === v.you.seat && v.you.legal) {
         const left = Math.max(0, Math.ceil(((usingBank ? deadline : baseDeadline) - now) / 1000));
         bankText = usingBank ? `타임뱅크 ${left}초` : `내 차례 ${left}초`;
+        // 타임뱅크가 남아 있으면 기본 시간이 끝나기 전에, 쓰는 중이면 마지막에 알린다
+        sounds.countdown(left);
       }
     }
 
@@ -502,8 +508,12 @@ export const tableView: View = (root, tableId) => {
         view = m.view;
         clockOffset = m.view.serverNow - Date.now();
         log.add(m.view, m.events);
+        sounds.update(m.view, m.events);
         paint();
-      } else if (m.t === "emote") showEmote(m.seat, m.id);
+      } else if (m.t === "emote") {
+        sounds.emote();
+        showEmote(m.seat, m.id);
+      }
       else if (m.t === "closed") finished(m.reason);
       else {
         // 같은 요청이 두 번 도착한 경우는 알리지 않는다

@@ -5,6 +5,7 @@ import { checkVersion, go, type View } from "../app.ts";
 import { deckToggle } from "../cards.ts";
 import { chips, h, toast } from "../dom.ts";
 import { rankList } from "./records.ts";
+import { settingsButton } from "../settings.ts";
 import { createRoomPanel } from "./rooms.ts";
 
 const PREFS_KEY = "lobbyPrefs";
@@ -235,8 +236,9 @@ export const lobbyView: View = async (root) => {
           h(
             "nav",
             {},
-            me.isAdmin && h("button", { class: "ghost", text: "관리자", onclick: () => go("/admin") }),
+            me.isAdmin && h("button", { class: "ghost", text: "개발자", onclick: () => go("/admin") }),
             deckToggle(),
+            settingsButton("tool", () => ({ isAdmin: me.isAdmin })),
             h("button", {
               class: "ghost",
               text: "로그아웃",

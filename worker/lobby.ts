@@ -2,15 +2,20 @@ import { DurableObject } from "cloudflare:workers";
 import {
   DIFFICULTIES,
   type AdminOverview,
+  type AdminUser,
   type Difficulty,
   type HandDetail,
   type Leaderboard,
   type MeInfo,
   type MyRecords,
   type RoomSummary,
+  type SystemInfo,
   type TableMode,
 } from "../shared/protocol.ts";
-import { AUTH, BOT, CHIPS, MIN_CLIENT_VERSION, RECORDS, ROOM, buyinRange, isLevel } from "../shared/rules.ts";
+import {
+  ADMIN, AUTH, BLIND_LEVELS, BOT, BUYIN_MAX_BB, BUYIN_MIN_BB, CHIPS, CLIENT_VERSION, MAX_SEATS, MIN_CLIENT_VERSION, RECORDS, ROOM,
+  TIMING, buyinRange, isLevel,
+} from "../shared/rules.ts";
 import { hashPassword, randomHex, safeEqual, sha256Hex } from "./crypto.ts";
 import { Records, dayOf, nextMidnight } from "./records.ts";
 import type { HandReport, RoomOptions } from "./room.ts";
@@ -95,6 +100,12 @@ export class Lobby extends DurableObject<Env> {
         chips INTEGER NOT NULL,
         created_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS bans (
+        user_id INTEGER PRIMARY KEY,
+        reason TEXT NOT NULL,
+        banned_by INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS rooms (
         table_id TEXT PRIMARY KEY,
         title TEXT NOT NULL,
@@ -120,6 +131,11 @@ export class Lobby extends DurableObject<Env> {
 
   private one<T extends Record<string, SqlStorageValue>>(query: string, ...args: unknown[]): T | null {
     return (this.sql.exec<T>(query, ...args).toArray()[0] as T | undefined) ?? null;
+  }
+
+  /** 정지된 계정이면 사유, 아니면 null */
+  private banOf(userId: number): string | null {
+    return this.one<{ reason: string }>("SELECT reason FROM bans WHERE user_id = ?", userId)?.reason ?? null;
   }
 
   private user(id: number): UserRow | null {
@@ -225,6 +241,9 @@ export class Lobby extends DurableObject<Env> {
       return fail(401, wrong);
     }
     this.sql.exec("DELETE FROM login_failures WHERE nick_key = ?", key);
+    // 비밀번호를 맞힌 본인에게만 정지 사실을 알린다
+    const ban = this.banOf(user.id);
+    if (ban !== null) return fail(403, ban ? `정지된 계정입니다 (사유: ${ban})` : "정지된 계정입니다");
     return ok({ token: await this.createSession(user.id) });
   }
 
@@ -236,7 +255,7 @@ export class Lobby extends DurableObject<Env> {
     this.records.countRequests(1, 2);
     const row = this.one<UserRow>(
       `SELECT users.* FROM sessions JOIN users ON users.id = sessions.user_id
-       WHERE token_hash = ? AND expires_at > ?`,
+       WHERE token_hash = ? AND expires_at > ? AND users.id NOT IN (SELECT user_id FROM bans)`,
       await sha256Hex(token),
       Date.now(),
     );
@@ -396,6 +415,165 @@ export class Lobby extends DurableObject<Env> {
     return ok({ balance: this.user(user.id)!.balance });
   }
 
+  // ───────── 유저 관리 ─────────
+
+  adminUsers(query: string): AdminUser[] {
+    const like = `%${query.trim().toLowerCase().slice(0, 12).replace(/[\\%_]/g, "\\$&")}%`;
+    return this.sql
+      .exec<{ id: number; nickname: string; balance: number; is_admin: number; created_at: number; chips: number | null; reason: string | null; hands: number | null }>(
+        `SELECT u.id, u.nickname, u.balance, u.is_admin, u.created_at, s.chips, b.reason, st.hands
+         FROM users u
+         LEFT JOIN seats s ON s.user_id = u.id
+         LEFT JOIN bans b ON b.user_id = u.id
+         LEFT JOIN user_stats st ON st.user_id = u.id
+         WHERE u.nick_key LIKE ? ESCAPE '\\' ORDER BY u.id DESC LIMIT ?`,
+        like, ADMIN.userListLimit,
+      )
+      .toArray()
+      .map((u) => ({
+        id: u.id,
+        nickname: u.nickname,
+        balance: u.balance,
+        tableChips: u.chips,
+        isAdmin: u.is_admin === 1,
+        banReason: u.reason,
+        hands: u.hands ?? 0,
+        createdAt: u.created_at,
+      }));
+  }
+
+  /** 정지·삭제 대상. 자기 자신과 다른 관리자는 막을 수 없다 */
+  private target(adminId: number, userId: unknown): Result<UserRow> {
+    const user = Number.isInteger(userId) ? this.user(userId as number) : null;
+    if (!user) return fail(404, "없는 사용자입니다");
+    if (user.id === adminId) return fail(409, "자기 계정은 정지하거나 삭제할 수 없습니다");
+    if (user.is_admin) return fail(409, "관리자 계정은 정지하거나 삭제할 수 없습니다");
+    return ok(user);
+  }
+
+  /** 접속을 먼저 막고(await 없이), 앉아 있으면 테이블에서 내보낸다 */
+  private async block(adminId: number, userId: number, reason: string): Promise<void> {
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec(
+        "INSERT OR REPLACE INTO bans (user_id, reason, banned_by, created_at) VALUES (?, ?, ?, ?)",
+        userId, reason, adminId, Date.now(),
+      );
+      this.sql.exec("DELETE FROM sessions WHERE user_id = ?", userId);
+    });
+    const seat = this.seatOf(userId);
+    // 테이블에 상태가 없으면(비정상) 기록된 칩을 돌려주고 정리한다
+    if (seat && !(await this.table(seat.table_id).kick(userId))) await this.cashOut(seat.seat_id, seat.chips);
+  }
+
+  private async refreshLeaderboard(): Promise<void> {
+    this.records.computeLeaderboard(Date.now());
+    await this.leaderboardChanged();
+  }
+
+  async adminBan(adminId: number, userId: unknown, reason: unknown): Promise<Result<null>> {
+    const found = this.target(adminId, userId);
+    if (!found.ok) return found;
+    const text = typeof reason === "string" ? reason.trim() : "";
+    if (text.length > ADMIN.banReasonMax) return fail(400, `사유는 ${ADMIN.banReasonMax}자까지입니다`);
+    await this.block(adminId, found.value.id, text);
+    await this.refreshLeaderboard();
+    return ok(null);
+  }
+
+  async adminUnban(userId: unknown): Promise<Result<null>> {
+    if (!Number.isInteger(userId) || !this.one("DELETE FROM bans WHERE user_id = ? RETURNING user_id", userId)) {
+      return fail(404, "정지된 계정이 아닙니다");
+    }
+    await this.refreshLeaderboard();
+    return ok(null);
+  }
+
+  /** 되돌릴 수 없으므로 닉네임을 그대로 입력해야 한다 */
+  async adminDeleteUser(adminId: number, userId: unknown, confirm: unknown): Promise<Result<null>> {
+    const found = this.target(adminId, userId);
+    if (!found.ok) return found;
+    const user = found.value;
+    if (confirm !== user.nickname) return fail(400, "확인용 닉네임이 일치하지 않습니다");
+    await this.block(adminId, user.id, this.banOf(user.id) ?? "삭제 처리 중");
+    // 내보내는 사이에 같은 계정의 삭제가 먼저 끝났을 수 있다
+    if (!this.user(user.id)) return ok(null);
+    this.ctx.storage.transactionSync(() => {
+      this.records.deleteUser(user.id, user.nickname);
+      // 착석 기록을 지우면 나중에 도착하는 칩 반환은 아무 일도 하지 않는다
+      for (const table of ["seats", "sessions", "ledger", "bans"]) {
+        this.sql.exec(`DELETE FROM ${table} WHERE user_id = ?`, user.id);
+      }
+      for (const key of [user.nickname.toLowerCase(), `#admin:${user.id}`, `#room:${user.id}`]) {
+        this.sql.exec("DELETE FROM login_failures WHERE nick_key = ?", key);
+      }
+      this.sql.exec("DELETE FROM users WHERE id = ?", user.id);
+    });
+    await this.refreshLeaderboard();
+    return ok(null);
+  }
+
+  /** 읽기 전용. 비밀값은 설정 여부만 알려준다 */
+  adminSystem(): SystemInfo {
+    const count = (query: string, ...args: unknown[]) => this.one<{ n: number }>(query, ...args)!.n.toLocaleString("ko-KR");
+    const secret = (this.env as Env & { ADMIN_KEY?: string }).ADMIN_KEY;
+    const sec = (ms: number) => `${ms / 1000}초`;
+    const num = (n: number) => n.toLocaleString("ko-KR");
+    const usage = this.records.usageToday();
+    return {
+      sections: [
+        {
+          title: "서버",
+          rows: [
+            ["서버 시각 (한국)", new Date(Date.now() + RECORDS.utcOffsetMs).toISOString().slice(0, 19).replace("T", " ")],
+            ["클라이언트 버전 (최신 / 최소)", `${CLIENT_VERSION} / ${MIN_CLIENT_VERSION}`],
+            ["점검 모드", this.maintenance ? "켜짐" : "꺼짐"],
+            ["관리자 키", secret && secret.length >= 12 ? "설정됨" : "설정 안 됨"],
+            ["DB 크기", `${(this.sql.databaseSize / 1024).toFixed(0)} KB`],
+            ["오늘 요청 추정 (Worker / DO)", `${num(usage.worker)} / ${num(usage.durable)}`],
+          ],
+        },
+        {
+          title: "데이터",
+          rows: [
+            ["가입자", count("SELECT COUNT(*) AS n FROM users")],
+            ["관리자", count("SELECT COUNT(*) AS n FROM users WHERE is_admin = 1")],
+            ["정지된 계정", count("SELECT COUNT(*) AS n FROM bans")],
+            ["유효한 로그인 세션", count("SELECT COUNT(*) AS n FROM sessions WHERE expires_at > ?", Date.now())],
+            ["테이블 (AI / 방)", `${count("SELECT COUNT(*) AS n FROM tables WHERE mode = 'ai'")} / ${count("SELECT COUNT(*) AS n FROM tables WHERE mode <> 'ai'")}`],
+            ["앉아 있는 유저", count("SELECT COUNT(*) AS n FROM seats")],
+            ["저장된 핸드", count("SELECT COUNT(*) AS n FROM hands")],
+            ["칩 이동 기록", count("SELECT COUNT(*) AS n FROM ledger")],
+          ],
+        },
+        {
+          title: "게임 규칙",
+          rows: [
+            ["블라인드", BLIND_LEVELS.map((l) => `${l.sb}/${l.bb}`).join(", ")],
+            ["바이인", `빅 블라인드의 ${BUYIN_MIN_BB}~${BUYIN_MAX_BB}배`],
+            ["테이블 최대 인원", `${MAX_SEATS}명`],
+            ["행동 시간 / 타임뱅크", `${sec(TIMING.actionMs)} / ${sec(TIMING.timebankMaxMs)}`],
+            ["핸드마다 타임뱅크 충전", sec(TIMING.timebankRechargeMs)],
+            ["연결 끊김 자리 유지", sec(TIMING.disconnectGraceMs)],
+            ["자리 비움 퇴장", `${TIMING.sitOutKickMs / 60_000}분`],
+            ["방 AI 최대 / 시작 최소 인원", `${ROOM.maxBots}명 / ${ROOM.minPlayers}명`],
+            ["AI 대전 AI 최대", `${BOT.maxInAiMode}명`],
+          ],
+        },
+        {
+          title: "칩·계정",
+          rows: [
+            ["시작 칩 / 출석 칩", `${num(CHIPS.start)} / ${num(CHIPS.daily)}`],
+            ["바닥 복구", `${num(CHIPS.brokeBelow)} 미만이면 ${CHIPS.restoreAfterMs / 60_000}분 뒤 ${num(CHIPS.restoreTo)}`],
+            ["로그인 유지", `${AUTH.sessionMs / 86_400_000}일`],
+            ["로그인 잠금", `${AUTH.loginMaxFailures}회 실패 시 ${AUTH.loginLockMs / 60_000}분`],
+            ["핸드 기록 보관", `${RECORDS.keepHandsMs / 86_400_000}일`],
+            ["리더보드 갱신 간격", sec(RECORDS.leaderboardIntervalMs)],
+          ],
+        },
+      ],
+    };
+  }
+
   private async shutTable(tableId: string, reason: "closed" | "maintenance", immediate: boolean): Promise<void> {
     // 테이블에 상태가 없으면(비정상) 기록된 칩을 돌려주고 정리한다
     if (!(await this.table(tableId).close(reason, immediate))) await this.tableClosed(tableId, 0);
@@ -430,6 +608,8 @@ export class Lobby extends DurableObject<Env> {
   }
 
   private buyinProblem(userId: number, level: number, buyin: number): string | null {
+    // 요청을 처리하는 사이에 정지·삭제됐을 수 있다. 착석 직전의 이 검사가 마지막 문이다
+    if (!this.user(userId) || this.banOf(userId) !== null) return "정지된 계정입니다";
     if (this.maintenance && !this.user(userId)!.is_admin) return "서버 점검 중입니다";
     const range = buyinRange(level);
     if (!Number.isInteger(buyin) || buyin < range.min || buyin > range.max) {
@@ -466,7 +646,18 @@ export class Lobby extends DurableObject<Env> {
     await this.leaderboardChanged();
   }
 
-  async reportHand(report: HandReport, requests: number): Promise<void> {
+  async reportHand(received: HandReport, requests: number): Promise<void> {
+    const gone = received.players.filter((p) => !this.user(p.userId));
+    const report: HandReport = gone.length
+      ? {
+          ...received,
+          players: received.players.filter((p) => !gone.includes(p)),
+          history: {
+            ...received.history,
+            seats: received.history.seats.map((s) => (gone.some((p) => p.seat === s.seat) ? { ...s, name: ADMIN.deletedName } : s)),
+          },
+        }
+      : received;
     const added = this.ctx.storage.transactionSync(() => {
       if (!this.records.addHand(report)) return false;
       for (const player of report.players) {

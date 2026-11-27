@@ -454,6 +454,11 @@ export class Room {
     this.remove(player, reason);
   }
 
+  /** 관리자가 계정을 막을 때. 나가기와 같은 방식으로 칩을 정산한다 */
+  kick(userId: number): void {
+    this.leave(userId, "banned");
+  }
+
   /** 점검·관리자 종료. immediate면 진행 중인 핸드를 없던 일로 하고 낸 칩을 돌려준다. */
   close(reason: CloseReason, immediate: boolean): void {
     if (this.state.closed) return;
