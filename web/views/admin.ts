@@ -105,7 +105,7 @@ export const adminView: View = async (root) => {
             h(
               "div",
               { class: "stack" },
-              h("p", { text: `${t.mode === "ai" ? "AI" : "매칭"} ${blindText(t.level)} · #${t.handNo} · ${t.players.join(", ") || "(비어 있음)"}` }),
+              h("p", { text: `${t.mode === "ai" ? "AI" : "방"} ${blindText(t.level)} · #${t.handNo} · ${t.players.join(", ") || "(비어 있음)"}` }),
               confirmButton("강제 종료 (진행 중인 핸드는 취소)", () => void run(() => api("admin/close", { tableId: t.tableId }), "종료했습니다")),
             ),
           ),

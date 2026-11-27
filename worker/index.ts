@@ -82,6 +82,9 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
 
   if (route === "GET /api/me") return json(await lobby.me(user.id));
   if (route === "POST /api/table/ai") return valueOf(await lobby.startAi(user.id, await readBody(request)));
+  if (route === "GET /api/rooms") return json(await lobby.rooms());
+  if (route === "POST /api/rooms") return valueOf(await lobby.createRoom(user.id, await readBody(request)));
+  if (route === "POST /api/rooms/join") return valueOf(await lobby.joinRoom(user.id, await readBody(request)));
   if (route === "POST /api/daily") return valueOf(await lobby.claimDaily(user.id));
   if (route === "GET /api/leaderboard") return json(await lobby.leaderboard());
   if (route === "GET /api/records") return json(await lobby.myRecords(user.id));
@@ -119,7 +122,6 @@ async function handleSocket(request: Request, env: Env, url: URL): Promise<Respo
   const forwarded = new Request(request);
   // 클라이언트가 보낸 값이 있어도 덮어쓴다
   forwarded.headers.set("x-user-id", String(user.id));
-  if (url.pathname === "/ws/queue") return lobbyStub(env).fetch(forwarded);
   const table = /^\/ws\/table\/([0-9a-f]{24})$/.exec(url.pathname);
   if (table) return env.TABLE.get(env.TABLE.idFromName(table[1]!)).fetch(forwarded);
   return errorJson(404, "없는 주소입니다");

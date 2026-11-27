@@ -1,8 +1,8 @@
 /** 게임 수치는 전부 이 파일에 모은다. */
 
 /** 클라이언트 빌드에 박히는 버전. 서버의 MIN_CLIENT_VERSION보다 낮으면 새로고침을 유도한다. */
-export const CLIENT_VERSION = 1;
-export const MIN_CLIENT_VERSION = 1;
+export const CLIENT_VERSION = 2;
+export const MIN_CLIENT_VERSION = 2;
 
 export const MAX_SEATS = 6;
 
@@ -45,14 +45,17 @@ export const TIMING = {
   emoteCooldownMs: 2_000,
 } as const;
 
-export const MATCH = {
+export const ROOM = {
+  /** 방장이 게임을 시작하는 데 필요한 인원 (AI 포함) */
   minPlayers: 2,
-  /** 이 시간 이상 기다리면 "AI로 빈자리 채우기" 제공 */
-  aiFillAfterMs: 30_000,
-  aiFillEnabled: true,
-  /** AI로 채울 때 앉히는 봇 수 */
-  aiFillBots: 3,
-  aiFillDifficulty: "normal",
+  /** 방장이 넣을 수 있는 AI 수. AI만으로는 방이 가득 차지 않아 사람 자리가 남는다 */
+  maxBots: MAX_SEATS - 2,
+  botDifficulty: "normal",
+  titleMax: 20,
+  passwordMin: 4,
+  passwordMax: 20,
+  /** 목록에 보여주는 방 수 */
+  listLimit: 50,
 } as const;
 
 export const CHIPS = {

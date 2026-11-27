@@ -1,5 +1,5 @@
 /** 핸드 기록, 개인 통계, 리더보드. Lobby의 SQLite를 사용한다. */
-import type { HandDetail, Leaderboard, MyRecords, RankRow, UsageEstimate } from "../shared/protocol.ts";
+import type { HandDetail, Leaderboard, MyRecords, RankRow, TableMode, UsageEstimate } from "../shared/protocol.ts";
 import { RECORDS } from "../shared/rules.ts";
 import type { HandReport } from "./room.ts";
 
@@ -116,7 +116,7 @@ export class Records {
         )
         .one().total;
     const recent = this.sql
-      .exec<{ key: string; mode: "ai" | "match"; level: number; net: number; pot_won: number; hand_name: string | null; ended_at: number }>(
+      .exec<{ key: string; mode: TableMode; level: number; net: number; pot_won: number; hand_name: string | null; ended_at: number }>(
         `SELECT p.key, h.mode, h.level, p.net, p.pot_won, p.hand_name, p.ended_at
          FROM hand_players p JOIN hands h ON h.key = p.key
          WHERE p.user_id = ? ORDER BY p.ended_at DESC LIMIT ?`,

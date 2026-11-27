@@ -128,7 +128,7 @@ export const recordsView: View = async (root) => {
           h(
             "button",
             { "aria-expanded": String(expanded === r.key), onclick: () => void toggle(r.key) },
-            h("span", { class: "muted small", text: `${time(r.endedAt)} · ${r.mode === "ai" ? "AI" : "매칭"} ${blindText(r.level)}` }),
+            h("span", { class: "muted small", text: `${time(r.endedAt)} · ${r.mode === "ai" ? "AI" : "방"} ${blindText(r.level)}` }),
             h("span", { class: "small", text: r.handName ?? "" }),
             h("strong", { class: "num", text: signed(r.net) }),
           ),

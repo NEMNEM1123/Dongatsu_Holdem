@@ -7,7 +7,7 @@ import { DurableObject } from "cloudflare:workers";
 import { secureRandomInt } from "../shared/cards.ts";
 import type { CloseReason, ClientMessage, Difficulty, ServerMessage, TableMode } from "../shared/protocol.ts";
 import { MIN_CLIENT_VERSION } from "../shared/rules.ts";
-import { Room, createRoomState, type Output, type Outbox, type RoomState } from "./room.ts";
+import { Room, createRoomState, type Output, type Outbox, type RoomOptions, type RoomState } from "./room.ts";
 
 export interface SeatRequest {
   userId: number;
@@ -23,6 +23,7 @@ export interface CreateTable {
   difficulty: Difficulty;
   humans: SeatRequest[];
   bots: number;
+  room?: RoomOptions;
 }
 
 const deps = { now: () => Date.now(), randomInt: secureRandomInt };
@@ -121,8 +122,14 @@ export class Table extends DurableObject<Env> {
       case "sitin":
         room.sitIn(userId);
         break;
-      case "fillbots":
-        error = room.fillBots(userId);
+      case "start":
+        error = room.start(userId);
+        break;
+      case "addbot":
+        error = room.addBot(userId);
+        break;
+      case "removebot":
+        error = room.removeBot(userId);
         break;
       case "emote":
         room.emote(userId, message.id);
@@ -230,6 +237,7 @@ export class Table extends DurableObject<Env> {
     const tableId = this.room!.state.id;
     if (message.type === "cashout") await lobby.cashOut(message.seatId, message.chips);
     else if (message.type === "report") await lobby.reportHand(message.report, message.requests);
+    else if (message.type === "room") await lobby.roomUpdated(tableId, message.host, message.started, message.bots);
     else await lobby.tableClosed(tableId, message.requests);
   }
 

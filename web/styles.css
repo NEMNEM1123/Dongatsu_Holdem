@@ -85,6 +85,18 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
 .segmented button.selected { background: var(--text); border-color: var(--text); color: var(--bg); font-weight: 700; }
 .segmented button small { display: block; font-size: 11px; font-weight: 400; line-height: 14px; opacity: 0.75; overflow: hidden; text-overflow: ellipsis; }
 
+/* ───────── 방 목록 ───────── */
+.play { display: flex; flex-direction: column; gap: 14px; }
+.room-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.room-item { border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); }
+.room-item.open { border-color: var(--muted); }
+.room-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 10px; width: 100%; padding: 9px 12px; text-align: left; background: transparent; border: 0; }
+.room-row strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.room-row small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 12px; }
+.room-row .room-state { grid-column: 2; grid-row: 1 / span 2; align-self: center; text-align: right; font-size: 12px; color: var(--muted); }
+.room-row .room-state b { display: block; color: var(--text); font-size: 15px; }
+.room-join { padding: 4px 12px 12px; }
+
 /* ───────── 4색 덱 전환 ───────── */
 .deck-toggle { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 4px 8px; font-size: 13px; white-space: nowrap; color: var(--muted); }
 .deck-toggle .swatch { display: inline-flex; gap: 1px; padding: 2px 4px; border-radius: 5px; background: #f7f7f4; }
@@ -136,6 +148,7 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
 .table-page .topbar { padding: 4px 8px; border-bottom: 1px solid var(--line); background: var(--panel); font-size: 13px; }
 .table-page .topbar > span { display: flex; gap: 8px; justify-content: center; align-items: baseline; flex-wrap: wrap; min-width: 0; line-height: 17px; text-align: center; }
 .table-page .topbar > span strong { color: var(--text); }
+.table-page .topbar .room-title { max-width: min(100%, 320px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .table-page .topbar > button { white-space: nowrap; }
 .tool { min-height: 36px; padding: 4px 9px; font-size: 13px; white-space: nowrap; }
 .tool[aria-pressed="true"] { background: var(--text); border-color: var(--text); color: var(--bg); font-weight: 700; }
@@ -265,6 +278,12 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
 .pre { display: flex; align-items: center; gap: 8px; min-height: 48px; padding: 0 16px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); cursor: pointer; }
 .pre:has(input:checked) { border-color: var(--accent); background: #33281a; font-weight: 700; }
 
+/* ───────── 대기실 ───────── */
+.room-host { display: flex; flex-direction: column; gap: 8px; text-align: center; }
+.host-mark { margin-right: 3px; font-size: 12px; }
+.waiting-room .seat.waiting:not(.offline) .plate { opacity: 1; }
+.room-wait { align-self: center; margin: auto 0; padding: 12px 18px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); text-align: center; }
+
 /* ───────── 좁은 화면 (세로 배치) ───────── */
 @media (max-width: 700px) {
   :root { --card-w: 46px; --card-h: 64px; }
@@ -273,7 +292,7 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
   .stack-chips small { display: none; }
   .board .card .index-suit { display: none; }
   .table-page .topbar { gap: 4px; padding: 4px; }
-  .table-page .topbar > span { flex-direction: column; align-items: center; gap: 0; font-size: 12px; line-height: 16px; white-space: nowrap; }
+  .table-page .topbar > span { flex: 1 1 0; overflow: hidden; flex-direction: column; align-items: center; gap: 0; font-size: 12px; line-height: 16px; white-space: nowrap; }
   .table-page .topbar .deck-name { display: none; }
   .table-page .topbar .deck-toggle { gap: 4px; padding: 4px 5px; }
   .table-page .topbar > button { padding: 4px; }

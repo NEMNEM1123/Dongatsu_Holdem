@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { fullDeck } from "../shared/cards.ts";
-import { TIMING } from "../shared/rules.ts";
+import { MAX_SEATS, ROOM, TIMING } from "../shared/rules.ts";
 import { Room } from "../worker/room.ts";
 import { Harness } from "./room-harness.ts";
 
@@ -265,15 +265,76 @@ test("칩을 다 잃어도 결과를 본 뒤에 내보낸다", () => {
   }
 });
 
-test("혼자 30초를 기다리면 AI로 빈자리를 채울 수 있다", () => {
-  const h = new Harness();
+test("방: 사람이 모여도 방장이 시작하기 전에는 카드를 돌리지 않는다", () => {
+  const h = new Harness("room", { waiting: true });
   h.join(1);
-  assert.ok(h.room.fillBots(1));
-  h.advance(30_000);
-  assert.equal(h.room.fillBots(1), null);
-  assert.equal(h.state.players.length, 4);
+  assert.ok(h.room.start(1), "혼자서는 시작할 수 없다");
+  h.join(2);
+  h.advance(10 * 60_000);
+  assert.equal(h.state.handNo, 0);
+  assert.ok(h.room.start(2), "방장이 아니면 시작할 수 없다");
+  assert.equal(h.room.viewFor(1)!.room!.canStart, true);
+  assert.equal(h.room.viewFor(2)!.room!.canStart, false);
+  assert.equal(h.room.start(1), null);
   h.advance(TIMING.firstHandDelayMs);
   assert.equal(h.state.handNo, 1);
+  assert.equal(h.room.viewFor(1)!.room!.waiting, false);
+});
+
+test("방: 방장만 AI를 넣고 빼며, 친구가 들어올 자리는 남는다", () => {
+  const h = new Harness("room", { waiting: true });
+  h.join(1);
+  h.join(2);
+  assert.ok(h.room.addBot(2));
+  for (let i = 0; i < MAX_SEATS; i++) h.room.addBot(1);
+  h.drain();
+  assert.equal(h.state.players.length, MAX_SEATS - 1);
+  assert.ok(h.room.addBot(1));
+  assert.ok(h.room.removeBot(2));
+  assert.equal(h.room.removeBot(1), null);
+  assert.equal(h.state.players.length, MAX_SEATS - 2);
+});
+
+test("방: 혼자인 방장도 AI를 최대 수까지만 넣고, AI와 시작할 수 있다", () => {
+  const h = new Harness("room", { waiting: true });
+  h.join(1);
+  for (let i = 0; i < MAX_SEATS; i++) h.room.addBot(1);
+  assert.equal(h.state.players.length, 1 + ROOM.maxBots);
+  assert.equal(h.room.start(1), null);
+  h.advance(TIMING.firstHandDelayMs);
+  assert.equal(h.state.handNo, 1);
+});
+
+test("방: 대기 중에 사람이 들어와 가득 차면 AI 하나를 빼서 자리를 남긴다", () => {
+  const h = new Harness("room", { waiting: true });
+  h.join(1);
+  for (let i = 0; i < ROOM.maxBots; i++) h.room.addBot(1);
+  h.join(2);
+  assert.equal(h.state.players.length, MAX_SEATS - 1);
+  assert.equal(h.state.players.filter((p) => p.userId !== null).length, 2);
+});
+
+test("방: 방장이 나가면 먼저 들어온 사람이 이어받고, 바뀐 방 정보를 알린다", () => {
+  const h = new Harness("room", { waiting: true });
+  for (const id of [1, 2, 3]) h.join(id);
+  h.room.leave(1);
+  h.drain();
+  assert.equal(h.state.hostUserId, 2);
+  assert.deepEqual(h.outbox.filter((m) => m.type === "room").at(-1), { type: "room", host: "user2", started: false, bots: 0 });
+  assert.equal(h.room.start(2), null);
+  h.drain();
+  assert.deepEqual(h.outbox.filter((m) => m.type === "room").at(-1), { type: "room", host: "user2", started: true, bots: 0 });
+});
+
+test("방: 마지막 사람이 나가면 AI가 남아 있어도 방을 닫는다", () => {
+  const h = new Harness("room", { waiting: true });
+  h.join(1);
+  h.room.addBot(1);
+  h.room.leave(1);
+  h.drain();
+  assert.equal(h.state.closed, true);
+  assert.equal(h.cashedOut(), 2000);
+  assert.equal(h.outbox.at(-1)!.type, "closed");
 });
 
 test("점검 종료: 일반은 핸드가 끝난 뒤, 즉시 종료는 낸 칩까지 반환", () => {

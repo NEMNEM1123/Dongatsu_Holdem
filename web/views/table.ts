@@ -2,7 +2,7 @@ import type { Card } from "../../shared/cards.ts";
 import type { Action, ActionKind, LegalActions, Street } from "../../shared/engine.ts";
 import { handName, scoreHand } from "../../shared/evaluator.ts";
 import type { ClientMessage, CloseReason, SeatView, ServerMessage, TableView } from "../../shared/protocol.ts";
-import { BLIND_LEVELS, EMOTES, MAX_SEATS, TIMING } from "../../shared/rules.ts";
+import { BLIND_LEVELS, EMOTES, MAX_SEATS, ROOM, TIMING } from "../../shared/rules.ts";
 import { checkVersion, go, showOverlay, type View } from "../app.ts";
 import { cardBack, cardEl, deckToggle } from "../cards.ts";
 import { chips, h, toast } from "../dom.ts";
@@ -175,7 +175,15 @@ export const tableView: View = (root, tableId) => {
         "div",
         { class: "plate" },
         h("div", { class: "ring" }),
-        h("div", { class: "name" }, v.button === s.seat ? h("span", { class: "dealer", text: "D", title: "딜러 버튼" }) : null, s.name, s.isBot ? h("span", { class: "tag", text: "AI" }) : null),
+        h(
+          "div",
+          { class: "name" },
+          v.button === s.seat ? h("span", { class: "dealer", text: "D", title: "딜러 버튼" }) : null,
+          // 이름이 길어 잘려도 보이도록 이름 앞에 둔다
+          v.room?.hostSeat === s.seat ? h("span", { class: "host-mark", text: "★", title: "방장", role: "img", "aria-label": "방장" }) : null,
+          s.name,
+          s.isBot ? h("span", { class: "tag", text: "AI" }) : null,
+        ),
         h("div", { class: "stack-chips num" }, chips(s.stack), h("small", { text: `${Math.floor(s.stack / bb)}BB` })),
         h("div", { class: "label" }, label ? h("span", { class: `badge ${kind}`, text: label }) : null),
         handName && winAmount !== undefined ? h("div", { class: "hand-name", text: handName }) : null,
@@ -216,7 +224,7 @@ export const tableView: View = (root, tableId) => {
   const paint = () => {
     const v = view!;
     title.replaceChildren(
-      h("strong", { text: v.mode === "ai" ? "AI 대전" : "매칭 대전" }),
+      h("strong", { class: "room-title", text: v.room ? `${v.room.locked ? "🔒 " : ""}${v.room.title}` : "AI 대전" }),
       h("span", { class: "num", text: `${blindText(v.level)}${v.handNo ? ` · #${v.handNo}` : ""}` }),
     );
 
@@ -265,9 +273,11 @@ export const tableView: View = (root, tableId) => {
       message.classList.add("result");
     } else {
       message.classList.remove("result");
-      message.textContent = v.street === "waiting" ? (v.seats.length < 2 ? "다른 플레이어를 기다리는 중" : "곧 시작합니다") : "";
+      const idle = v.room?.waiting ? `대기실 · ${v.seats.length}/${MAX_SEATS}명` : v.seats.length < 2 ? "다른 플레이어를 기다리는 중" : "곧 시작합니다";
+      message.textContent = v.street === "waiting" ? idle : "";
     }
 
+    stage.classList.toggle("waiting-room", !!v.room?.waiting);
     const rows: HTMLElement[] = v.seats.map((s) => seatEl(s, winners, best, revealDelay));
     for (let i = 0; i < MAX_SEATS; i++) {
       const seat = (v.you.seat + i) % MAX_SEATS;
@@ -337,8 +347,37 @@ export const tableView: View = (root, tableId) => {
     return h("label", { class: "pre" }, box, text);
   };
 
+  /** 시작 전 방의 아래쪽 영역. 방장에게는 AI와 시작 버튼을 보여준다 */
+  const waitingPanel = (room: NonNullable<TableView["room"]>): HTMLElement => {
+    const v = view!;
+    const host = v.seats.find((s) => s.seat === room.hostSeat)?.name ?? "";
+    if (room.hostSeat !== v.you.seat) {
+      return h("p", { class: "room-wait", role: "status", text: `방장 ${host}님이 시작하기를 기다리는 중입니다` });
+    }
+    return h(
+      "div",
+      { class: "room-host" },
+      h("p", { class: "muted small", text: room.canStart ? "모두 모였으면 시작하세요" : `${ROOM.minPlayers}명 이상이면 시작할 수 있습니다. 친구를 기다리거나 AI를 넣으세요` }),
+      h(
+        "div",
+        { class: "action-row" },
+        h("button", { class: "action", text: "AI 추가", disabled: !room.canAddBot, onclick: () => send({ t: "addbot" }) }),
+        h("button", { class: "action", text: "AI 빼기", disabled: !room.canRemoveBot, onclick: () => send({ t: "removebot" }) }),
+        h("button", { class: "action primary", text: "게임 시작", disabled: !room.canStart, onclick: () => send({ t: "start" }) }),
+      ),
+    );
+  };
+
   function paintControls(): void {
     const v = view!;
+    if (v.room?.waiting) {
+      const r = v.room;
+      const key = `room:${r.hostSeat}:${r.canStart}:${r.canAddBot}:${r.canRemoveBot}:${v.seats.map((s) => s.name).join()}`;
+      if (key === controlsKey) return;
+      controlsKey = key;
+      controls.replaceChildren(waitingPanel(r));
+      return;
+    }
     const legal = v.you.legal;
     const me = v.seats.find((s) => s.seat === v.you.seat)!;
     if (preHand !== v.handNo) {
@@ -418,8 +457,9 @@ export const tableView: View = (root, tableId) => {
     if (v.you.sittingOut) {
       wanted.push({ key: "sitin", build: () => h("button", { class: "primary", text: "자리 비움 중 · 복귀하기", onclick: () => send({ t: "sitin" }) }) });
     }
-    if (v.fillBotsAt !== null && now >= v.fillBotsAt) {
-      wanted.push({ key: "fill", build: () => h("button", { text: "AI로 빈자리 채우기", onclick: () => send({ t: "fillbots" }) }) });
+    // 게임 중에 혼자 남은 방장은 AI를 불러 계속할 수 있다
+    if (v.room && !v.room.waiting && v.room.canAddBot && v.seats.length < ROOM.minPlayers) {
+      wanted.push({ key: "addbot", build: () => h("button", { text: "AI 추가", onclick: () => send({ t: "addbot" }) }) });
     }
     if (bankText) wanted.push({ key: "time", build: () => h("span", { class: "time-left" }) });
     // 버튼을 매번 새로 만들면 누르는 순간 사라질 수 있어, 구성이 바뀔 때만 교체

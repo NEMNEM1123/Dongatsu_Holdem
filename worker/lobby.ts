@@ -7,13 +7,13 @@ import {
   type Leaderboard,
   type MeInfo,
   type MyRecords,
-  type QueueServerMessage,
+  type RoomSummary,
   type TableMode,
 } from "../shared/protocol.ts";
-import { AUTH, BOT, CHIPS, MATCH, MAX_SEATS, MIN_CLIENT_VERSION, RECORDS, buyinRange, isLevel } from "../shared/rules.ts";
+import { AUTH, BOT, CHIPS, MIN_CLIENT_VERSION, RECORDS, ROOM, buyinRange, isLevel } from "../shared/rules.ts";
 import { hashPassword, randomHex, safeEqual, sha256Hex } from "./crypto.ts";
 import { Records, dayOf, nextMidnight } from "./records.ts";
-import type { HandReport } from "./room.ts";
+import type { HandReport, RoomOptions } from "./room.ts";
 import type { SeatRequest } from "./table.ts";
 
 /** RPC로는 에러 종류가 전달되지 않아 결과 값으로 돌려준다 */
@@ -36,7 +36,7 @@ type UserRow = {
 
 type SeatRow = { seat_id: string; user_id: number; table_id: string; mode: TableMode; level: number; chips: number };
 
-type Waiter = { userId: number; level: number; buyin: number; since: number };
+type RoomRow = { table_id: string; title: string; salt: string; pass_hash: string | null };
 
 export interface AuthUser {
   id: number;
@@ -46,8 +46,6 @@ export interface AuthUser {
 
 export class Lobby extends DurableObject<Env> {
   private sql: SqlStorage;
-  /** 매칭은 한 번에 하나씩 처리해야 같은 사람·자리가 두 번 배정되지 않는다 */
-  private matching: Promise<void> = Promise.resolve();
   private records: Records;
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -95,6 +93,16 @@ export class Lobby extends DurableObject<Env> {
         mode TEXT NOT NULL,
         level INTEGER NOT NULL,
         chips INTEGER NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS rooms (
+        table_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        host TEXT NOT NULL,
+        salt TEXT NOT NULL,
+        pass_hash TEXT,
+        started INTEGER NOT NULL DEFAULT 0,
+        bots INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS login_failures (
@@ -325,22 +333,28 @@ export class Lobby extends DurableObject<Env> {
     await this.ctx.storage.setAlarm(nextMidnight(now) + 1_000);
   }
 
-  // ───────── 관리자 ─────────
-
-  async claimAdmin(userId: number, key: unknown): Promise<Result<null>> {
-    const secret = (this.env as Env & { ADMIN_KEY?: string }).ADMIN_KEY;
-    if (!secret || secret.length < 12) return fail(403, "관리자 키가 설정되지 않았습니다 (12자 이상)");
-    const lockKey = `#admin:${userId}`;
+  /** 비밀값을 확인하기 전에 시도 횟수를 올린다. 잠긴 상태면 false. 맞히면 호출한 쪽에서 지운다 */
+  private countAttempt(lockKey: string): boolean {
     const failures = this.one<{ count: number; locked_until: number }>(
       "SELECT count, locked_until FROM login_failures WHERE nick_key = ?", lockKey,
     );
-    if (failures && failures.locked_until > Date.now()) return fail(429, "잠시 후 다시 시도하세요");
+    if (failures && failures.locked_until > Date.now()) return false;
     const count = (failures?.count ?? 0) + 1;
     const lock = count >= AUTH.loginMaxFailures;
     this.sql.exec(
       "INSERT OR REPLACE INTO login_failures (nick_key, count, locked_until) VALUES (?, ?, ?)",
       lockKey, lock ? 0 : count, lock ? Date.now() + AUTH.loginLockMs : 0,
     );
+    return true;
+  }
+
+  // ───────── 관리자 ─────────
+
+  async claimAdmin(userId: number, key: unknown): Promise<Result<null>> {
+    const secret = (this.env as Env & { ADMIN_KEY?: string }).ADMIN_KEY;
+    if (!secret || secret.length < 12) return fail(403, "관리자 키가 설정되지 않았습니다 (12자 이상)");
+    const lockKey = `#admin:${userId}`;
+    if (!this.countAttempt(lockKey)) return fail(429, "잠시 후 다시 시도하세요");
     const matches = typeof key === "string" && safeEqual(await sha256Hex(key), await sha256Hex(secret));
     if (!matches) return fail(403, "관리자 키가 맞지 않습니다");
     this.sql.exec("DELETE FROM login_failures WHERE nick_key = ?", lockKey);
@@ -400,10 +414,7 @@ export class Lobby extends DurableObject<Env> {
     if (typeof on !== "boolean") return fail(400, "on 값이 필요합니다");
     this.records.set("maintenance", on ? "1" : "0");
     if (on) {
-      for (const ws of this.queueSockets()) this.dismiss(ws, { t: "error", message: "서버 점검 중입니다" });
-      await this.lock(async () => {
-        for (const t of this.allTables()) await this.shutTable(t.table_id, "maintenance", false);
-      });
+      for (const t of this.allTables()) await this.shutTable(t.table_id, "maintenance", false);
     }
     return ok(null);
   }
@@ -474,6 +485,11 @@ export class Lobby extends DurableObject<Env> {
     for (const seat of this.sql.exec<SeatRow>("SELECT * FROM seats WHERE table_id = ?", tableId).toArray()) {
       await this.cashOut(seat.seat_id, seat.chips);
     }
+    this.deleteTable(tableId);
+  }
+
+  private deleteTable(tableId: string): void {
+    this.sql.exec("DELETE FROM rooms WHERE table_id = ?", tableId);
     this.sql.exec("DELETE FROM tables WHERE table_id = ?", tableId);
   }
 
@@ -481,19 +497,29 @@ export class Lobby extends DurableObject<Env> {
     mode: TableMode,
     level: number,
     difficulty: Difficulty,
-    entries: { userId: number; buyin: number }[],
+    entry: { userId: number; buyin: number },
     bots: number,
+    room?: RoomOptions & { salt: string; passHash: string | null },
   ): Promise<string> {
     const tableId = randomHex(12);
+    // 첫 await 전에 착석까지 기록해야 같은 사람이 두 곳에 앉지 않는다
     this.sql.exec("INSERT INTO tables (table_id, mode, level, created_at) VALUES (?, ?, ?, ?)", tableId, mode, level, Date.now());
-    const humans = entries.map((e) => this.reserve(e.userId, tableId, mode, level, e.buyin));
+    const human = this.reserve(entry.userId, tableId, mode, level, entry.buyin);
+    if (room) {
+      this.sql.exec(
+        "INSERT INTO rooms (table_id, title, host, salt, pass_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        tableId, room.title, human.name, room.salt, room.passHash, Date.now(),
+      );
+    }
     try {
-      if (!(await this.table(tableId).create({ id: tableId, mode, level, difficulty, humans, bots }))) {
-        throw new Error("테이블 생성 실패");
-      }
+      const created = await this.table(tableId).create({
+        id: tableId, mode, level, difficulty, humans: [human], bots,
+        room: room && { title: room.title, locked: room.locked, hostUserId: room.hostUserId },
+      });
+      if (!created) throw new Error("테이블 생성 실패");
     } catch (error) {
-      for (const human of humans) await this.cashOut(human.seatId, human.chips);
-      this.sql.exec("DELETE FROM tables WHERE table_id = ?", tableId);
+      await this.cashOut(human.seatId, human.chips);
+      this.deleteTable(tableId);
       throw error;
     }
     return tableId;
@@ -511,156 +537,104 @@ export class Lobby extends DurableObject<Env> {
     if (!DIFFICULTIES.includes(difficulty as Difficulty)) return fail(400, "난이도가 잘못됐습니다");
     const problem = this.buyinProblem(userId, level, buyin as number);
     if (problem) return fail(409, problem);
-    for (const ws of this.queueSockets().filter((s) => this.waiter(s).userId === userId)) ws.close(1000, "ai");
     const tableId = await this.openTable(
-      "ai", level, difficulty as Difficulty, [{ userId, buyin: buyin as number }], bots as number,
+      "ai", level, difficulty as Difficulty, { userId, buyin: buyin as number }, bots as number,
     );
     return ok({ tableId });
   }
 
-  // ───────── 매칭 대기열 (WebSocket) ─────────
+  // ───────── 방 ─────────
 
-  private queueSockets(): WebSocket[] {
-    return this.ctx.getWebSockets("queue").filter((ws) => ws.readyState === WebSocket.OPEN);
-  }
-
-  private waiter(ws: WebSocket): Waiter {
-    return ws.deserializeAttachment() as Waiter;
-  }
-
-  private tell(ws: WebSocket, message: QueueServerMessage): void {
-    try {
-      ws.send(JSON.stringify(message));
-    } catch {
-      // 닫히는 중인 소켓
-    }
-  }
-
-  private dismiss(ws: WebSocket, message: QueueServerMessage): void {
-    this.tell(ws, message);
-    ws.close(1000, message.t);
-  }
-
-  private announceQueue(level: number): void {
-    const waiting = this.queueSockets().filter((ws) => this.waiter(ws).level === level);
-    for (const ws of waiting) {
-      this.tell(ws, { t: "queued", since: this.waiter(ws).since, waiting: waiting.length, serverNow: Date.now() });
-    }
-  }
-
-  async fetch(request: Request): Promise<Response> {
-    if (request.headers.get("upgrade") !== "websocket") return new Response("websocket only", { status: 426 });
-    const userId = Number(request.headers.get("x-user-id"));
-    const url = new URL(request.url);
-    const level = Number(url.searchParams.get("level"));
-    const buyin = Number(url.searchParams.get("buyin"));
-    const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
-    const response = new Response(null, { status: 101, webSocket: client });
-
-    const seat = this.seatOf(userId);
-    const problem = !isLevel(level) ? "블라인드 단계가 잘못됐습니다" : this.buyinProblem(userId, level, buyin);
-    if (seat?.mode === "match" || problem) {
-      server.accept();
-      this.dismiss(server, seat?.mode === "match" ? { t: "matched", tableId: seat.table_id } : { t: "error", message: problem! });
-      return response;
-    }
-
-    for (const old of this.queueSockets()) {
-      if (this.waiter(old).userId === userId) old.close(4001, "replaced");
-    }
-    this.ctx.acceptWebSocket(server, ["queue"]);
-    server.serializeAttachment({ userId, level, buyin, since: Date.now() } satisfies Waiter);
-    this.ctx.waitUntil(this.queueMatch(level));
-    return response;
-  }
-
-  async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer): Promise<void> {
-    if (typeof raw !== "string" || raw !== JSON.stringify({ t: "fillbots" })) return;
-    const waiter = this.waiter(ws);
-    if (!MATCH.aiFillEnabled || Date.now() - waiter.since < MATCH.aiFillAfterMs) {
-      this.tell(ws, { t: "error", message: "아직 AI를 부를 수 없습니다" });
-      return;
-    }
-    await this.lock(async () => {
-      if (ws.readyState !== WebSocket.OPEN) return;
-      const problem = this.buyinProblem(waiter.userId, waiter.level, waiter.buyin);
-      if (problem) return this.dismiss(ws, { t: "error", message: problem });
-      const tableId = await this.openTable("match", waiter.level, MATCH.aiFillDifficulty, [waiter], MATCH.aiFillBots);
-      this.dismiss(ws, { t: "matched", tableId });
-    });
-    this.announceQueue(waiter.level);
-  }
-
-  async webSocketClose(ws: WebSocket, code: number): Promise<void> {
-    try {
-      ws.close(code === 1005 || code === 1006 ? 1000 : code, "bye");
-    } catch {
-      // 이미 닫힌 소켓
-    }
-    this.announceQueue(this.waiter(ws).level);
-  }
-
-  private lock(work: () => Promise<void>): Promise<void> {
-    const run = this.matching.then(work).catch((error) => console.error("매칭 오류", error));
-    this.matching = run;
-    return run;
-  }
-
-  private async queueMatch(level: number): Promise<void> {
-    await this.lock(() => this.match(level));
-    this.announceQueue(level);
-  }
-
-  /** 같은 블라인드 단계 대기자만 묶는다 */
-  private async match(level: number): Promise<void> {
-    const waiting = () =>
-      this.queueSockets()
-        .filter((ws) => this.waiter(ws).level === level)
-        .sort((a, b) => this.waiter(a).since - this.waiter(b).since);
-    /** 대기하는 동안 잔고 등이 바뀐 사람은 돌려보낸다 */
-    const valid = (ws: WebSocket): boolean => {
-      if (ws.readyState !== WebSocket.OPEN) return false;
-      const problem = this.buyinProblem(this.waiter(ws).userId, level, this.waiter(ws).buyin);
-      if (problem) this.dismiss(ws, { t: "error", message: problem });
-      return !problem;
-    };
-
-    // 1) 빈자리가 있는 테이블부터 채운다
-    const open = this.sql
-      .exec<{ table_id: string }>(
-        `SELECT t.table_id FROM tables t JOIN seats s ON s.table_id = t.table_id
-         WHERE t.mode = 'match' AND t.level = ? GROUP BY t.table_id
-         HAVING COUNT(s.seat_id) < ? ORDER BY COUNT(s.seat_id) DESC, t.created_at`,
-        level,
-        MAX_SEATS,
+  rooms(): RoomSummary[] {
+    return this.sql
+      .exec<{ table_id: string; title: string; host: string; level: number; locked: number; started: number; humans: number; bots: number }>(
+        `SELECT r.table_id, r.title, r.host, t.level, r.pass_hash IS NOT NULL AS locked, r.started, r.bots, COUNT(s.seat_id) AS humans
+         FROM rooms r JOIN tables t ON t.table_id = r.table_id JOIN seats s ON s.table_id = r.table_id
+         GROUP BY r.table_id ORDER BY r.started, r.created_at DESC LIMIT ?`,
+        ROOM.listLimit,
       )
-      .toArray();
-    for (const ws of waiting()) {
-      for (const { table_id } of open) {
-        if (!valid(ws)) break;
-        const w = this.waiter(ws);
-        const request = this.reserve(w.userId, table_id, "match", level, w.buyin);
-        let seated = false;
-        try {
-          seated = await this.table(table_id).seat(request);
-        } catch (error) {
-          console.error("착석 실패", error);
-        }
-        if (seated) {
-          this.dismiss(ws, { t: "matched", tableId: table_id });
-          break;
-        }
-        await this.cashOut(request.seatId, request.chips);
-      }
+      .toArray()
+      .map((r) => ({
+        tableId: r.table_id,
+        title: r.title,
+        host: r.host,
+        level: r.level,
+        locked: r.locked === 1,
+        started: r.started === 1,
+        humans: r.humans,
+        bots: r.bots,
+      }));
+  }
+
+  async createRoom(
+    userId: number,
+    options: { title?: unknown; password?: unknown; level?: unknown; buyin?: unknown },
+  ): Promise<Result<{ tableId: string }>> {
+    const { level, buyin } = options;
+    if (!isLevel(level)) return fail(400, "블라인드 단계가 잘못됐습니다");
+    const raw = typeof options.title === "string" ? options.title : "";
+    const title = raw.replace(/[\p{C}\s]+/gu, " ").trim() || `${this.user(userId)!.nickname}의 방`;
+    if (title.length > ROOM.titleMax) return fail(400, `방 제목은 ${ROOM.titleMax}자까지입니다`);
+    const password = typeof options.password === "string" ? options.password : "";
+    if (password && (password.length < ROOM.passwordMin || password.length > ROOM.passwordMax)) {
+      return fail(400, `방 비밀번호는 ${ROOM.passwordMin}~${ROOM.passwordMax}자입니다 (비우면 공개 방)`);
+    }
+    const salt = randomHex(16);
+    // 계정 비밀번호와 달리 방이 없어지면 함께 지워지는 값이라, 시도 횟수 제한과 가벼운 해시로 지킨다
+    const passHash = password ? await sha256Hex(`${salt}:${password}`) : null;
+    // 여기부터 착석 기록까지는 await 없이 이어진다
+    const problem = this.buyinProblem(userId, level, buyin as number);
+    if (problem) return fail(409, problem);
+    const tableId = await this.openTable("room", level, ROOM.botDifficulty, { userId, buyin: buyin as number }, 0, {
+      title, locked: passHash !== null, hostUserId: userId, salt, passHash,
+    });
+    return ok({ tableId });
+  }
+
+  async joinRoom(
+    userId: number,
+    options: { tableId?: unknown; password?: unknown; buyin?: unknown },
+  ): Promise<Result<{ tableId: string }>> {
+    const { tableId, buyin } = options;
+    const gone = () => fail(404, "없어진 방입니다. 목록을 새로고침하세요");
+    const find = () =>
+      typeof tableId === "string"
+        ? this.one<RoomRow & { level: number }>(
+            "SELECT r.table_id, r.title, r.salt, r.pass_hash, t.level FROM rooms r JOIN tables t ON t.table_id = r.table_id WHERE r.table_id = ?",
+            tableId,
+          )
+        : null;
+    const room = find();
+    if (!room) return gone();
+    // 이미 이 방에 앉아 있으면 그대로 들여보낸다
+    if (this.seatOf(userId)?.table_id === room.table_id) return ok({ tableId: room.table_id });
+
+    if (room.pass_hash !== null) {
+      const lockKey = `#room:${userId}`;
+      if (!this.countAttempt(lockKey)) return fail(429, "비밀번호 시도가 너무 많습니다. 잠시 후 다시 시도하세요");
+      const password = typeof options.password === "string" ? options.password.slice(0, ROOM.passwordMax + 1) : "";
+      if (!safeEqual(await sha256Hex(`${room.salt}:${password}`), room.pass_hash)) return fail(403, "방 비밀번호가 맞지 않습니다");
+      this.sql.exec("DELETE FROM login_failures WHERE nick_key = ?", lockKey);
+      if (!find()) return gone();
     }
 
-    // 2) 남은 사람이 둘 이상이면 새 테이블
-    for (;;) {
-      const group = waiting().filter(valid).slice(0, MAX_SEATS);
-      if (group.length < MATCH.minPlayers) return;
-      const entries = group.map((ws) => this.waiter(ws));
-      const tableId = await this.openTable("match", level, MATCH.aiFillDifficulty, entries, 0);
-      for (const ws of group) this.dismiss(ws, { t: "matched", tableId });
+    const problem = this.buyinProblem(userId, room.level, buyin as number);
+    if (problem) return fail(409, problem);
+    const request = this.reserve(userId, room.table_id, "room", room.level, buyin as number);
+    let seated = false;
+    try {
+      seated = await this.table(room.table_id).seat(request);
+    } catch (error) {
+      console.error("착석 실패", error);
     }
+    if (!seated) {
+      await this.cashOut(request.seatId, request.chips);
+      return fail(409, "방이 가득 찼거나 닫히는 중입니다");
+    }
+    return ok({ tableId: room.table_id });
+  }
+
+  roomUpdated(tableId: string, host: string, started: boolean, bots: number): void {
+    this.sql.exec("UPDATE rooms SET host = ?, started = ?, bots = ? WHERE table_id = ?", host, started ? 1 : 0, bots, tableId);
   }
 }

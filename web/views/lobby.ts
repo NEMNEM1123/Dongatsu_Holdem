@@ -1,11 +1,11 @@
-import type { Difficulty, Leaderboard, MeInfo, QueueServerMessage, TableMode } from "../../shared/protocol.ts";
-import { BLIND_LEVELS, BOT, CHIPS, MATCH, buyinRange } from "../../shared/rules.ts";
+import type { Difficulty, Leaderboard, MeInfo, TableMode } from "../../shared/protocol.ts";
+import { BLIND_LEVELS, BOT, CHIPS, buyinRange } from "../../shared/rules.ts";
 import { api } from "../api.ts";
 import { checkVersion, go, type View } from "../app.ts";
 import { deckToggle } from "../cards.ts";
 import { chips, h, toast } from "../dom.ts";
-import { openChannel, type Channel } from "../socket.ts";
 import { rankList } from "./records.ts";
+import { createRoomPanel } from "./rooms.ts";
 
 const PREFS_KEY = "lobbyPrefs";
 
@@ -19,13 +19,50 @@ interface Prefs {
 const loadPrefs = (): Prefs => {
   const defaults: Prefs = { mode: "ai", level: 0, bots: 3, difficulty: "normal" };
   try {
-    return { ...defaults, ...(JSON.parse(localStorage.getItem(PREFS_KEY) ?? "{}") as Partial<Prefs>) };
+    const prefs = { ...defaults, ...(JSON.parse(localStorage.getItem(PREFS_KEY) ?? "{}") as Partial<Prefs>) };
+    // 예전에 저장한 "빠른 매칭"은 방으로 바꾼다
+    if (prefs.mode !== "ai") prefs.mode = "room";
+    return prefs;
   } catch {
     return defaults;
   }
 };
 
-function segmented<T extends string | number>(
+/** 바이인 슬라이더. 잔고가 모자라면 안내만 보여주고 value는 null */
+export function buyinField(level: number, balance: number, current: number, onChange: (value: number) => void) {
+  const range = buyinRange(level);
+  if (balance < range.min) {
+    const element = h("p", { class: "muted", text: `이 단계는 잔고가 ${chips(range.min)} 이상이어야 합니다.` });
+    return { element, value: null };
+  }
+  const max = Math.min(range.max, balance);
+  const value = current >= range.min && current <= max ? current : max;
+  const label = h("strong", { class: "num", text: chips(value) });
+  const step = BLIND_LEVELS[level]!.bb;
+  const element = h(
+    "label",
+    { class: "field" },
+    h("span", { class: "label" }, "바이인 ", label),
+    h("input", {
+      type: "range",
+      min: String(range.min),
+      max: String(max),
+      step: String(step),
+      value: String(value),
+      disabled: max === range.min,
+      oninput: (e: Event) => {
+        // 단계 간격 때문에 끝값에 못 닿는 경우를 보정
+        const v = Number((e.target as HTMLInputElement).value);
+        const picked = max - v < step ? max : v;
+        label.textContent = chips(picked);
+        onChange(picked);
+      },
+    }),
+  );
+  return { element, value };
+}
+
+export function segmented<T extends string | number>(
   label: string,
   options: { value: T; text: string; hint?: string }[],
   current: T,
@@ -93,17 +130,8 @@ export const lobbyView: View = async (root) => {
   };
   const prefs = loadPrefs();
   let buyin = 0;
-  let queue: Channel | null = null;
-  let queued: { since: number; waiting: number; offset: number } | null = null;
-  let timer = 0;
   let disposed = false;
-
-  const stopQueue = () => {
-    queue?.close();
-    queue = null;
-    queued = null;
-    clearInterval(timer);
-  };
+  const rooms = createRoomPanel({ me: () => me, rerender: () => render() });
 
   const startAi = async () => {
     try {
@@ -117,58 +145,6 @@ export const lobbyView: View = async (root) => {
     } catch (error) {
       toast((error as Error).message);
     }
-  };
-
-  const queueStatus = h("p", { role: "status" });
-  const fillButton = h("button", {
-    text: "AI로 빈자리 채우기",
-    hidden: true,
-    onclick: () => queue?.send({ t: "fillbots" }),
-  });
-
-  const paintQueue = () => {
-    if (!queued) {
-      queueStatus.textContent = "대기열에 연결하는 중…";
-      return;
-    }
-    const waited = Date.now() + queued.offset - queued.since;
-    queueStatus.textContent = `상대를 찾는 중 · ${Math.max(0, Math.floor(waited / 1000))}초 · 같은 단계 대기 ${queued.waiting}명`;
-    fillButton.hidden = !(MATCH.aiFillEnabled && waited >= MATCH.aiFillAfterMs);
-  };
-
-  const startQueue = () => {
-    stopQueue();
-    queue = openChannel<QueueServerMessage>(`/ws/queue?level=${prefs.level}&buyin=${buyin}`, {
-      message: (m) => {
-        if (m.t === "queued") queued = { since: m.since, waiting: m.waiting, offset: m.serverNow - Date.now() };
-        else if (m.t === "matched") {
-          stopQueue();
-          go(`/table/${m.tableId}`);
-          return;
-        } else {
-          toast(m.message);
-          if (!queued || queue === null) {
-            stopQueue();
-            render();
-            return;
-          }
-        }
-        paintQueue();
-      },
-      status: (connected) => {
-        if (!connected) queued = null;
-        paintQueue();
-      },
-      ended: () => {
-        if (disposed || !queue) return;
-        stopQueue();
-        render();
-      },
-    });
-    timer = window.setInterval(paintQueue, 500);
-    fillButton.hidden = true;
-    render();
-    paintQueue();
   };
 
   const playPanel = (): HTMLElement => {
@@ -186,7 +162,7 @@ export const lobbyView: View = async (root) => {
         "section",
         { class: "panel stack" },
         h("h2", { text: "진행 중인 테이블이 있습니다" }),
-        h("p", { class: "muted", text: `${seat.mode === "ai" ? "AI 대전" : "매칭 대전"} · ${blindText(seat.level)}` }),
+        h("p", { class: "muted", text: `${seat.mode === "ai" ? "AI 대전" : "방"} · ${blindText(seat.level)}` }),
         h("button", { class: "primary", text: "테이블로 돌아가기", onclick: () => go(`/table/${seat.tableId}`) }),
       );
     }
@@ -199,85 +175,50 @@ export const lobbyView: View = async (root) => {
         h("button", { text: "다시 확인", onclick: () => void refreshMe() }),
       );
     }
-    if (queue) {
-      return h(
-        "section",
-        { class: "panel stack" },
-        h("h2", { text: `빠른 매칭 · ${blindText(prefs.level)}` }),
-        queueStatus,
-        fillButton,
-        h("button", { text: "취소", onclick: () => (stopQueue(), render()) }),
-      );
-    }
-
-    const range = buyinRange(prefs.level);
-    const affordable = me.balance >= range.min;
-    const max = Math.min(range.max, Math.max(range.min, me.balance));
-    if (buyin < range.min || buyin > max) buyin = max;
-    const buyinLabel = h("strong", { class: "num", text: chips(buyin) });
     const set = <K extends keyof Prefs>(key: K, value: Prefs[K]) => {
       prefs[key] = value;
       localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
       if (key === "level") buyin = 0;
+      if (key === "mode" && value === "room") void rooms.refresh();
       render();
     };
+    const modes = segmented<TableMode>(
+      "모드",
+      [{ value: "ai", text: "AI 대전", hint: "혼자 바로 시작" }, { value: "room", text: "방", hint: "만들거나 들어가기" }],
+      prefs.mode,
+      (v) => set("mode", v),
+    );
+    if (prefs.mode === "room") {
+      return h("div", { class: "play" }, h("section", { class: "panel" }, modes), rooms.render());
+    }
+
+    const field = buyinField(prefs.level, me.balance, buyin, (v) => (buyin = v));
+    if (field.value !== null) buyin = field.value;
 
     return h(
       "section",
       { class: "panel stack" },
-      segmented<TableMode>(
-        "모드",
-        [{ value: "ai", text: "AI 대전", hint: "혼자 바로 시작" }, { value: "match", text: "빠른 매칭", hint: "다른 사람과 실시간" }],
-        prefs.mode,
-        (v) => set("mode", v),
-      ),
+      modes,
       segmented(
         "블라인드",
         BLIND_LEVELS.map((_, i) => ({ value: i, text: blindText(i), hint: `바이인 ${chips(buyinRange(i).min)}~` })),
         prefs.level,
         (v) => set("level", v),
       ),
-      prefs.mode === "ai" &&
-        segmented(
-          "AI 인원",
-          Array.from({ length: BOT.maxInAiMode }, (_, i) => ({ value: i + 1, text: `${i + 1}명` })),
-          prefs.bots,
-          (v) => set("bots", v),
-        ),
-      prefs.mode === "ai" &&
-        segmented<Difficulty>(
-          "난이도",
-          [{ value: "easy", text: "쉬움" }, { value: "normal", text: "보통" }, { value: "hard", text: "어려움" }],
-          prefs.difficulty,
-          (v) => set("difficulty", v),
-        ),
-      affordable &&
-        h(
-          "label",
-          { class: "field" },
-          h("span", { class: "label" }, "바이인 ", buyinLabel),
-          h("input", {
-            type: "range",
-            min: String(range.min),
-            max: String(max),
-            step: String(BLIND_LEVELS[prefs.level]!.bb),
-            value: String(buyin),
-            disabled: max === range.min,
-            oninput: (e: Event) => {
-              // 단계 간격 때문에 끝값에 못 닿는 경우를 보정
-              const v = Number((e.target as HTMLInputElement).value);
-              buyin = max - v < BLIND_LEVELS[prefs.level]!.bb ? max : v;
-              buyinLabel.textContent = chips(buyin);
-            },
-          }),
-        ),
-      !affordable && h("p", { class: "muted", text: `이 단계는 잔고가 ${chips(range.min)} 이상이어야 합니다.` }),
-      h("button", {
-        class: "primary big",
-        text: prefs.mode === "ai" ? "게임 시작" : "매칭 시작",
-        disabled: !affordable,
-        onclick: () => (prefs.mode === "ai" ? void startAi() : startQueue()),
-      }),
+      segmented(
+        "AI 인원",
+        Array.from({ length: BOT.maxInAiMode }, (_, i) => ({ value: i + 1, text: `${i + 1}명` })),
+        prefs.bots,
+        (v) => set("bots", v),
+      ),
+      segmented<Difficulty>(
+        "난이도",
+        [{ value: "easy", text: "쉬움" }, { value: "normal", text: "보통" }, { value: "hard", text: "어려움" }],
+        prefs.difficulty,
+        (v) => set("difficulty", v),
+      ),
+      field.element,
+      h("button", { class: "primary big", text: "게임 시작", disabled: field.value === null, onclick: () => void startAi() }),
     );
   };
 
@@ -300,7 +241,6 @@ export const lobbyView: View = async (root) => {
               class: "ghost",
               text: "로그아웃",
               onclick: async () => {
-                stopQueue();
                 await api("logout", {});
                 go("/login");
               },
@@ -331,6 +271,7 @@ export const lobbyView: View = async (root) => {
   };
 
   render();
+  if (prefs.mode === "room") void rooms.refresh();
   paintRestore();
   const restoreTimer = window.setInterval(paintRestore, 1000);
   void api<Leaderboard>("leaderboard")
@@ -357,7 +298,6 @@ export const lobbyView: View = async (root) => {
     disposed = true;
     clearInterval(restoreTimer);
     clearTimeout(recheckTimer);
-    stopQueue();
   };
 };
 

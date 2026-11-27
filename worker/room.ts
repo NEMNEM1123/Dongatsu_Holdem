@@ -18,7 +18,7 @@ import {
   type Step,
 } from "../shared/engine.ts";
 import type { CloseReason, Difficulty, ResultView, SeatView, TableMode, TableView } from "../shared/protocol.ts";
-import { BLIND_LEVELS, BOT, BUYIN_MAX_BB, EMOTES, MATCH, MAX_SEATS, TIMING } from "../shared/rules.ts";
+import { BLIND_LEVELS, BOT, BUYIN_MAX_BB, EMOTES, MAX_SEATS, ROOM, TIMING } from "../shared/rules.ts";
 
 export interface RoomPlayer {
   seat: number;
@@ -69,6 +69,8 @@ export interface HandReport {
 export type Outbox =
   | { type: "cashout"; seatId: string; chips: number }
   | { type: "report"; report: HandReport; requests: number }
+  /** 방 목록에 보여줄 정보가 바뀜 */
+  | { type: "room"; host: string; started: boolean; bots: number }
   | { type: "closed"; requests: number };
 
 export interface RoomState {
@@ -91,8 +93,14 @@ export interface RoomState {
   nextHandAt: number | null;
   /** 칩을 다 잃은 사람을 내보낼 시각 (마지막 결과를 보여준 뒤) */
   bustAt: number | null;
-  /** 사람이 혼자가 된 시각 */
-  aloneSince: number | null;
+  /** 방 모드에서만 쓴다 */
+  title?: string;
+  locked?: boolean;
+  hostUserId?: number | null;
+  /** 방장이 시작하기 전. 없으면(AI 대전) 바로 진행한다 */
+  waiting?: boolean;
+  /** 마지막으로 Lobby에 알린 방 정보 */
+  announced?: string;
   /** 이번 핸드 뒤에 테이블을 닫는다 */
   closing: CloseReason | null;
   closed: boolean;
@@ -117,9 +125,23 @@ export interface Output {
 
 const emptyOutput = (): Output => ({ events: [], kicked: [], emotes: [], changed: false });
 
-export function createRoomState(opts: { id: string; mode: TableMode; level: number; difficulty: Difficulty }): RoomState {
+export interface RoomOptions {
+  title: string;
+  locked: boolean;
+  hostUserId: number;
+}
+
+export function createRoomState(opts: {
+  id: string;
+  mode: TableMode;
+  level: number;
+  difficulty: Difficulty;
+  room?: RoomOptions;
+}): RoomState {
+  const { room, ...rest } = opts;
   return {
-    ...opts,
+    ...rest,
+    ...(room ? { ...room, waiting: true } : {}),
     players: [],
     hand: null,
     handNo: 0,
@@ -132,7 +154,6 @@ export function createRoomState(opts: { id: string; mode: TableMode; level: numb
     botActAt: null,
     nextHandAt: null,
     bustAt: null,
-    aloneSince: null,
     closing: null,
     closed: false,
     outbox: [],
@@ -214,6 +235,7 @@ export class Room {
       this.newPlayer({ seat, id: `u:${info.userId}`, userId: info.userId, seatId: info.seatId, name: info.name, stack: info.chips, bot: null }),
     );
     this.afterSeatChange();
+    if (this.state.waiting) this.keepSeatForHuman();
     return true;
   }
 
@@ -243,9 +265,30 @@ export class Room {
 
   private afterSeatChange(): void {
     this.out.changed = true;
-    const alone = this.state.mode === "match" && this.state.players.length === 1 && this.humans().length === 1;
-    this.state.aloneSince = alone ? (this.state.aloneSince ?? this.now) : null;
+    this.announce();
     this.scheduleNextHand(TIMING.firstHandDelayMs);
+  }
+
+  /** AI가 섞인 방이 가득 차면 AI를 하나 빼서 사람 자리를 남긴다 */
+  private keepSeatForHuman(): void {
+    if (this.state.mode !== "room" || this.state.players.length < MAX_SEATS || this.humans().length < 2) return;
+    const bot = this.state.players.find((p) => p.bot !== null);
+    if (bot) this.remove(bot, "left");
+  }
+
+  /** 방장·시작 여부·AI 수가 바뀌었으면 Lobby에 알린다 */
+  private announce(): void {
+    if (this.state.title === undefined || this.state.closed) return;
+    const info = {
+      host: this.humans().find((p) => p.userId === this.state.hostUserId)?.name ?? "",
+      started: !this.state.waiting,
+      bots: this.state.players.length - this.humans().length,
+    };
+    const key = JSON.stringify(info);
+    // 방을 만드는 중(방장이 앉기 전)에는 알릴 것이 없다
+    if (!info.host || key === this.state.announced) return;
+    this.state.announced = key;
+    this.state.outbox.push({ type: "room", ...info });
   }
 
   connect(userId: number): boolean {
@@ -301,17 +344,58 @@ export class Room {
     this.scheduleNextHand(TIMING.firstHandDelayMs);
   }
 
-  canFillBots(): boolean {
+  // ───────── 방장 ─────────
+
+  private botCount(): number {
+    return this.state.players.length - this.humans().length;
+  }
+
+  private canStartRoom(): boolean {
+    return !!this.state.waiting && !this.state.closing && this.eligible().length >= ROOM.minPlayers;
+  }
+
+  private canAddBot(): boolean {
     return (
-      MATCH.aiFillEnabled &&
-      this.state.aloneSince !== null &&
-      this.now >= this.state.aloneSince + MATCH.aiFillAfterMs
+      this.state.mode === "room" &&
+      !this.state.closed &&
+      !this.state.closing &&
+      this.botCount() < ROOM.maxBots &&
+      // 친구가 들어올 자리 하나는 남긴다
+      this.state.players.length < MAX_SEATS - 1
     );
   }
 
-  fillBots(userId: number): string | null {
-    if (!this.playerByUser(userId) || !this.canFillBots()) return "지금은 AI를 부를 수 없습니다";
-    this.addBots(MATCH.aiFillBots, MATCH.aiFillDifficulty);
+  private canRemoveBot(): boolean {
+    return !!this.state.waiting && this.botCount() > 0;
+  }
+
+  private isHost(userId: number): boolean {
+    return this.state.hostUserId === userId && !!this.playerByUser(userId);
+  }
+
+  /** 거부하면 이유를 돌려준다 */
+  start(userId: number): string | null {
+    if (!this.isHost(userId)) return "방장만 시작할 수 있습니다";
+    if (!this.canStartRoom()) return `${ROOM.minPlayers}명 이상일 때 시작할 수 있습니다`;
+    this.state.waiting = false;
+    this.out.changed = true;
+    this.announce();
+    this.scheduleNextHand(TIMING.firstHandDelayMs);
+    return null;
+  }
+
+  addBot(userId: number): string | null {
+    if (!this.isHost(userId)) return "방장만 AI를 넣을 수 있습니다";
+    if (!this.canAddBot()) return "지금은 AI를 더 넣을 수 없습니다";
+    this.addBots(1, ROOM.botDifficulty);
+    return null;
+  }
+
+  removeBot(userId: number): string | null {
+    if (!this.isHost(userId)) return "방장만 AI를 뺄 수 있습니다";
+    if (!this.canRemoveBot()) return "지금은 AI를 뺄 수 없습니다";
+    // 가장 나중에 들어온 AI부터
+    this.remove(this.state.players.filter((p) => p.bot !== null).at(-1)!, "left");
     return null;
   }
 
@@ -480,10 +564,10 @@ export class Room {
   }
 
   private canStart(): boolean {
-    if (this.state.closed || this.state.closing) return false;
+    if (this.state.closed || this.state.closing || this.state.waiting) return false;
     const players = this.eligible();
     // 접속한 사람이 없으면 봇끼리 진행하지 않는다
-    return players.length >= MATCH.minPlayers && players.some((p) => p.bot === null && p.connected);
+    return players.length >= ROOM.minPlayers && players.some((p) => p.bot === null && p.connected);
   }
 
   private scheduleNextHand(delayMs: number): void {
@@ -656,11 +740,7 @@ export class Room {
     if (this.state.closed) return;
     if (this.state.closing) return this.finish(this.state.closing);
 
-    // AI로 채운 매칭 테이블이 가득 차면 봇을 하나 빼서 사람 자리를 남긴다
-    if (this.state.mode === "match" && this.state.players.length === MAX_SEATS && this.humans().length >= 2) {
-      const bot = this.state.players.find((p) => p.bot !== null);
-      if (bot) this.remove(bot, "left");
-    }
+    this.keepSeatForHuman();
 
     const showdown = hand.result!.reveals.length > 0;
     const delay = showdown ? TIMING.showdownDelayMs : TIMING.nextHandDelayMs;
@@ -681,6 +761,10 @@ export class Room {
         // 남은 사람이 없으면 테이블 정리. 진행 중인 핸드는 봇만 남은 것이므로 버린다.
         this.finish(reason);
         return;
+      }
+      // 방장이 나가면 먼저 들어온 사람이 이어받는다
+      if (player.userId === this.state.hostUserId) {
+        this.state.hostUserId = (this.humans().find((p) => !p.leaving) ?? this.humans()[0]!).userId;
       }
     }
     this.afterSeatChange();
@@ -751,6 +835,20 @@ export class Room {
       };
     }
 
+    const host = me.userId === state.hostUserId;
+    const room: TableView["room"] =
+      state.title === undefined
+        ? null
+        : {
+            title: state.title,
+            locked: !!state.locked,
+            waiting: !!state.waiting,
+            hostSeat: state.players.find((p) => p.userId === state.hostUserId)?.seat ?? null,
+            canStart: host && this.canStartRoom(),
+            canAddBot: host && this.canAddBot(),
+            canRemoveBot: host && this.canRemoveBot(),
+          };
+
     return {
       tableId: state.id,
       mode: state.mode,
@@ -772,7 +870,7 @@ export class Room {
       turn: state.turn,
       result: resultView,
       nextHandAt: state.nextHandAt,
-      fillBotsAt: MATCH.aiFillEnabled && state.aloneSince !== null ? state.aloneSince + MATCH.aiFillAfterMs : null,
+      room,
       serverNow: this.now,
     };
   }

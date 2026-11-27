@@ -1,6 +1,6 @@
 # 돈까스 홀덤
 
-텍사스 홀덤(노리밋) 웹 게임. AI 대전과 빠른 매칭을 지원합니다.
+텍사스 홀덤(노리밋) 웹 게임. AI 대전과 방 게임(방 만들기·입장, 선택 비밀번호)을 지원합니다.
 칩은 게임 안에서만 쓰는 가상 화폐이며 현금 충전·환전·거래 기능은 없습니다.
 
 ## 로컬 실행
@@ -19,7 +19,7 @@ npm run check    # 타입 검사 + 테스트 + 빌드
 ADMIN_KEY=12자이상의아무문자열
 ```
 
-혼자서 매칭을 시험할 때는 일반 창과 시크릿 창처럼 쿠키가 분리된 창을 사용하세요.
+혼자서 방 입장을 시험할 때는 일반 창과 시크릿 창처럼 쿠키가 분리된 창을 사용하세요.
 
 ## 배포 (Cloudflare Workers Builds)
 
@@ -55,5 +55,5 @@ Durable Object 저장 구조(SQLite 테이블, 테이블 상태 모양)를 바�
 | `shared/` | 카드, 족보, 핸드 상태 머신, 봇, 수치(`rules.ts`), 메시지 타입 |
 | `worker/room.ts` | 테이블 운영(착석, 타이머, 이탈, 재연결). Cloudflare 비의존 |
 | `worker/table.ts` | 테이블 Durable Object: 저장, WebSocket, 알람 |
-| `worker/lobby.ts`, `records.ts` | 계정, 칩 이동, 매칭 대기열, 기록, 리더보드 |
+| `worker/lobby.ts`, `records.ts` | 계정, 칩 이동, 방 목록, 기록, 리더보드 |
 | `web/` | 화면 (Vite + TypeScript, 프레임워크 없음) |

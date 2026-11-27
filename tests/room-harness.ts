@@ -10,11 +10,14 @@ export class Harness {
   outbox: Outbox[] = [];
   kicked: Output["kicked"] = [];
 
-  constructor(mode: TableMode = "match", opts: { level?: number; seed?: number; difficulty?: Difficulty } = {}) {
+  /** 방 모드는 방장(1번)이 이미 시작한 상태가 기본. waiting: true면 시작 전 대기실 */
+  constructor(mode: TableMode = "room", opts: { level?: number; seed?: number; difficulty?: Difficulty; waiting?: boolean } = {}) {
+    const room = mode === "room" ? { title: "시험 방", locked: false, hostUserId: 1 } : undefined;
     this.room = new Room(
-      createRoomState({ id: "t1", mode, level: opts.level ?? 0, difficulty: opts.difficulty ?? "normal" }),
+      createRoomState({ id: "t1", mode, level: opts.level ?? 0, difficulty: opts.difficulty ?? "normal", room }),
       { now: () => this.now, randomInt: seeded(opts.seed ?? 3) },
     );
+    if (room && !opts.waiting) this.state.waiting = false;
   }
 
   get state() {

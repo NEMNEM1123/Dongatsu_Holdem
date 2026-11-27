@@ -2,7 +2,7 @@
 import type { Card } from "./cards.ts";
 import type { Action, ActionKind, HandEvent, LegalActions, Pot, Street } from "./engine.ts";
 
-export type TableMode = "ai" | "match";
+export type TableMode = "ai" | "room";
 export type Difficulty = "easy" | "normal" | "hard";
 
 export const DIFFICULTIES: readonly Difficulty[] = ["easy", "normal", "hard"];
@@ -79,6 +79,20 @@ export interface AdminOverview {
   tables: { tableId: string; mode: TableMode; level: number; players: string[]; handNo: number }[];
 }
 
+// ───────── 방 ─────────
+
+/** 로비의 방 목록 한 줄. 비밀번호는 있는지만 알린다 */
+export interface RoomSummary {
+  tableId: string;
+  title: string;
+  host: string;
+  level: number;
+  locked: boolean;
+  started: boolean;
+  humans: number;
+  bots: number;
+}
+
 // ───────── 테이블 ─────────
 
 export type SeatStatus = "waiting" | "playing" | "folded" | "allin" | "sitout";
@@ -106,6 +120,18 @@ export interface ResultView {
   pots: { amount: number; winners: { seat: number; amount: number }[] }[];
 }
 
+export interface RoomView {
+  title: string;
+  locked: boolean;
+  /** 방장이 아직 게임을 시작하지 않음 */
+  waiting: boolean;
+  hostSeat: number | null;
+  /** 아래 셋은 방장에게만 true가 될 수 있다 */
+  canStart: boolean;
+  canAddBot: boolean;
+  canRemoveBot: boolean;
+}
+
 export interface TableView {
   tableId: string;
   mode: TableMode;
@@ -129,8 +155,8 @@ export interface TableView {
   turn: { seat: number; startedAt: number; baseDeadline: number; deadline: number } | null;
   result: ResultView | null;
   nextHandAt: number | null;
-  /** 이 시각 이후 "AI로 빈자리 채우기" 가능. 해당 없으면 null */
-  fillBotsAt: number | null;
+  /** 방에서 하는 게임이면 방 정보 */
+  room: RoomView | null;
   /** 시계 차이 보정용 */
   serverNow: number;
 }
@@ -148,7 +174,9 @@ export type ClientMessage =
   | { t: "action"; handNo: number; seq: number; action: Action }
   | { t: "leave" }
   | { t: "sitin" }
-  | { t: "fillbots" }
+  | { t: "start" }
+  | { t: "addbot" }
+  | { t: "removebot" }
   | { t: "emote"; id: number };
 
 export type ServerMessage =
@@ -156,12 +184,3 @@ export type ServerMessage =
   | { t: "error"; message: string }
   | { t: "emote"; seat: number; id: number }
   | { t: "closed"; reason: CloseReason };
-
-// ───────── 매칭 대기열 ─────────
-
-export type QueueClientMessage = { t: "fillbots" };
-
-export type QueueServerMessage =
-  | { t: "queued"; since: number; waiting: number; serverNow: number }
-  | { t: "matched"; tableId: string }
-  | { t: "error"; message: string };
