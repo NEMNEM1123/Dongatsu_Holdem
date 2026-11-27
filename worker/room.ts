@@ -3,7 +3,7 @@
  * Cloudflare에 의존하지 않으므로 가짜 시계로 테스트할 수 있다.
  * 저장·전송·알람은 table.ts가 담당한다.
  */
-import { botViewFor, decide } from "../shared/bot.ts";
+import { botViewFor, decide, observeHand, type BotMemory } from "../shared/bot.ts";
 import { fullDeck, shuffle, type RandomInt } from "../shared/cards.ts";
 import {
   EngineError,
@@ -84,6 +84,8 @@ export interface RoomState {
   roster: { seat: number; id: string; userId: number | null; seatId: string | null; name: string }[];
   history: HandEvent[];
   lastActions: Record<number, SeatView["lastAction"]>;
+  /** 어려움 난이도 봇이 쓰는 상대 성향 기록 */
+  memory: BotMemory;
   turn: TableView["turn"];
   botActAt: number | null;
   nextHandAt: number | null;
@@ -125,6 +127,7 @@ export function createRoomState(opts: { id: string; mode: TableMode; level: numb
     roster: [],
     history: [],
     lastActions: {},
+    memory: {},
     turn: null,
     botActAt: null,
     nextHandAt: null,
@@ -436,7 +439,7 @@ export class Room {
     const player = this.state.players.find((p) => p.seat === hand.toAct)!;
     this.state.botActAt = null;
     this.state.turn = null;
-    const view = botViewFor(hand, player.seat);
+    const view = botViewFor(hand, player.seat, this.state.history, this.state.memory);
     let step: Step;
     try {
       step = applyAction(hand, player.seat, decide(view, player.bot!, this.deps.randomInt));
@@ -620,6 +623,7 @@ export class Room {
       if (hp) player.stack = hp.stack;
     }
     this.pushReport(this.report());
+    observeHand(this.state.memory, hand.players, this.state.history);
 
     for (const player of this.state.players.slice()) {
       if (this.state.closed) return;
