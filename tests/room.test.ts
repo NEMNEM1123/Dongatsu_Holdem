@@ -290,3 +290,18 @@ test("점검 종료: 일반은 핸드가 끝난 뒤, 즉시 종료는 낸 칩까
   hard.drain();
   assert.equal(hard.cashedOut(), 4000);
 });
+
+test("콜 받지 못한 칩이 없으면 나가는 즉시 칩을 반환한다", () => {
+  const h = new Harness();
+  for (const id of [1, 2, 3]) h.join(id);
+  h.advance(TIMING.firstHandDelayMs);
+  const first = h.turnUser(); // 아직 한 푼도 안 냈다
+  h.room.leave(first);
+  h.drain();
+  assert.equal(h.room.playerByUser(first), undefined);
+  const out = h.outbox.find((m) => m.type === "cashout")!;
+  assert.equal(out.type === "cashout" && out.chips, 2000);
+  assert.equal(h.state.hand!.street, "preflop");
+  for (let i = 0; i < 20 && h.state.hand!.street !== "complete"; i++) h.passive();
+  assert.equal(h.cashedOut() + h.chipsOnTable(), 6000);
+});

@@ -99,6 +99,8 @@ export const tableView: View = (root, tableId) => {
       return;
     }
     leaving = true;
+    // 칩 반환이 핸드 종료까지 미뤄지는 경우 로비에서 안내를 바꾼다
+    sessionStorage.setItem("leftTable", tableId);
     send({ t: "leave" });
     later(() => go("/"), 1500);
   };

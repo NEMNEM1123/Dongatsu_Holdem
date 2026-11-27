@@ -69,12 +69,26 @@ export function openChannel<T>(
     if (document.visibilityState === "visible" && (!ws || ws.readyState > WebSocket.OPEN)) reconnectNow();
   };
 
+  // 다른 페이지로 이동하면 브라우저가 이 페이지를 보관하면서 연결을 살려 둘 수 있다.
+  // 서버가 "접속 중"으로 오해하지 않게 직접 닫고, 뒤로 돌아오면 다시 붙는다.
+  const onPageHide = () => {
+    const old = ws;
+    ws = null;
+    clearTimeout(retryTimer);
+    old?.close(1000);
+  };
+  const onPageShow = (event: PageTransitionEvent) => {
+    if (event.persisted) reconnectNow();
+  };
+
   const stop = () => {
     stopped = true;
     clearTimeout(retryTimer);
     clearInterval(heartbeat);
     document.removeEventListener("visibilitychange", onVisible);
     window.removeEventListener("online", reconnectNow);
+    window.removeEventListener("pagehide", onPageHide);
+    window.removeEventListener("pageshow", onPageShow);
   };
 
   heartbeat = window.setInterval(() => {
@@ -84,6 +98,8 @@ export function openChannel<T>(
   }, HEARTBEAT_MS);
   document.addEventListener("visibilitychange", onVisible);
   window.addEventListener("online", reconnectNow);
+  window.addEventListener("pagehide", onPageHide);
+  window.addEventListener("pageshow", onPageShow);
   connect();
 
   return {

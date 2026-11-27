@@ -134,6 +134,14 @@ export const lobbyView: View = async (root) => {
   };
 
   const playPanel = (): HTMLElement => {
+    if (me.seat && sessionStorage.getItem("leftTable") === me.seat.tableId) {
+      return h(
+        "section",
+        { class: "panel stack" },
+        h("h2", { text: "나온 테이블을 정리하는 중입니다" }),
+        h("p", { class: "muted", text: "콜을 기다리는 베팅이 있어, 이번 핸드가 끝나면 남은 칩이 잔고로 돌아옵니다." }),
+      );
+    }
     if (me.seat) {
       const seat = me.seat;
       return h(
@@ -254,7 +262,7 @@ export const lobbyView: View = async (root) => {
   render();
 
   // 방금 테이블에서 나온 경우 칩 반환이 조금 늦을 수 있어 다시 확인한다
-  let rechecks = 3;
+  let rechecks = 60;
   let recheckTimer = 0;
   const recheck = () => {
     if (!me.seat || rechecks-- <= 0) return;

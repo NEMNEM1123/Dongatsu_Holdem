@@ -328,26 +328,45 @@ export class Room {
     if (!player || player.leaving) return;
     const hp = this.inHand(player);
 
-    if (this.handRunning && hp) {
-      const others = this.state.hand!.players.filter((p) => p !== hp).map((p) => p.committed);
-      const uncalled = Math.max(0, hp.committed - Math.max(0, ...others));
-      // AI 대전은 테이블이 바로 끝나고, 이미 폴드한 사람은 칩이 확정돼 있다
-      if (this.state.mode === "ai" || (hp.folded && uncalled === 0)) {
-        // 콜 받지 못한 초과분까지는 돌려준다
-        player.stack = hp.stack + uncalled;
-        this.recordAbandoned(player);
-        this.remove(player, reason);
-        return;
-      }
+    if (!this.handRunning || !hp) {
+      this.remove(player, reason);
+      return;
+    }
+    if (this.state.mode === "ai") {
+      // 테이블이 바로 끝난다. 콜 받지 못한 초과분까지는 돌려준다.
+      this.settleEarly(player, hp.stack + this.uncalled(player), reason);
+      return;
+    }
+    if (!hp.folded) {
       player.leaving = reason;
       this.out.kicked.push({ userId, reason });
       this.out.changed = true;
-      const wasTurn = this.state.hand!.toAct === player.seat;
-      if (wasTurn) this.state.turn = null;
-      // 정산이 끝나야 최종 칩이 정해지므로 반환은 핸드 종료 때 한다
+      if (this.state.hand!.toAct === player.seat) this.state.turn = null;
       this.apply(forceFold(this.state.hand!, player.seat));
-      return;
+      // 폴드로 핸드가 끝났으면 이미 정산하고 내보냈다
+      if (!this.state.players.includes(player) || !this.handRunning) return;
     }
+    if (this.uncalled(player) === 0) {
+      // 폴드했고 돌려받을 칩도 없으면 최종 칩이 확정됐다
+      this.settleEarly(player, this.inHand(player)!.stack, reason);
+    } else if (!player.leaving) {
+      player.leaving = reason;
+      this.out.kicked.push({ userId, reason });
+      this.out.changed = true;
+    }
+    // 그 외에는 콜 여부가 정해져야 하므로 핸드가 끝날 때 반환한다
+  }
+
+  /** 아직 아무도 콜하지 않은 내 베팅 */
+  private uncalled(player: RoomPlayer): number {
+    const hp = this.inHand(player)!;
+    const others = this.state.hand!.players.filter((p) => p.id !== hp.id).map((p) => p.committed);
+    return Math.max(0, hp.committed - Math.max(0, ...others));
+  }
+
+  private settleEarly(player: RoomPlayer, stack: number, reason: CloseReason): void {
+    player.stack = stack;
+    this.recordAbandoned(player);
     this.remove(player, reason);
   }
 
