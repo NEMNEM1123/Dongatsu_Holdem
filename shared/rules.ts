@@ -67,7 +67,7 @@ export const ROOM = {
 
 /** 알바(청소하기). 횟수 제한 없이 할 수 있다. 칩을 받는 속도는 minMs가 정한다 */
 export const JOB = {
-  reward: 1_000,
+  reward: 100,
   /** 닦아야 하는 얼룩 수 */
   stains: 12,
   /** 얼룩 하나를 지우는 데 필요한 문지르기 횟수 */
