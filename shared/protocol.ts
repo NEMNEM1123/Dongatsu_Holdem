@@ -12,6 +12,7 @@ export interface MeInfo {
   nickname: string;
   balance: number;
   isAdmin: boolean;
+  minClientVersion: number;
   /** 앉아 있는 테이블 */
   seat: { tableId: string; mode: TableMode; level: number; chips: number } | null;
 }

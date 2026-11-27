@@ -1,0 +1,449 @@
+import type { Card } from "../../shared/cards.ts";
+import type { Action, ActionKind, LegalActions } from "../../shared/engine.ts";
+import type { ClientMessage, CloseReason, SeatView, ServerMessage, TableView } from "../../shared/protocol.ts";
+import { EMOTES, MAX_SEATS, TIMING } from "../../shared/rules.ts";
+import { checkVersion, go, showOverlay, type View } from "../app.ts";
+import { cardBack, cardEl, toggleFourColor } from "../cards.ts";
+import { chips, h, toast } from "../dom.ts";
+import { openChannel } from "../socket.ts";
+import { blindText } from "./lobby.ts";
+
+const ACTION_TEXT: Record<ActionKind, string> = { fold: "폴드", check: "체크", call: "콜", bet: "벳", raise: "레이즈" };
+
+const CLOSE_TEXT: Record<CloseReason, string> = {
+  left: "테이블에서 나왔습니다.",
+  disconnected: "연결이 오래 끊겨 테이블에서 나왔습니다.",
+  sitout: "자리를 오래 비워 테이블에서 나왔습니다.",
+  busted: "테이블 칩을 모두 잃었습니다.",
+  closed: "테이블이 종료됐습니다.",
+  maintenance: "서버 점검으로 테이블이 종료됐습니다.",
+  "not-seated": "이미 끝난 테이블입니다.",
+};
+
+/** 올인으로 여러 장이 한 번에 깔릴 때 한 장씩 보이는 간격 */
+const DEAL_STAGGER_MS = 350;
+
+type PreAction = "checkfold" | "callany" | null;
+
+export const tableView: View = (root, tableId) => {
+  let view: TableView | null = null;
+  /** 서버 시각 - 내 시각 */
+  let clockOffset = 0;
+  let preAction: PreAction = null;
+  let preHand = 0;
+  let controlsKey = "";
+  let sentKey = "";
+  let lastBoard = { handNo: 0, count: 0 };
+  let celebratedHand = 0;
+  let leaving = false;
+  let overlay: HTMLElement | null = null;
+  const timers = new Set<number>();
+  const later = (fn: () => void, ms: number) => {
+    const id = window.setTimeout(() => (timers.delete(id), fn()), ms);
+    timers.add(id);
+  };
+
+  const title = h("span", { class: "muted" });
+  const board = h("div", { class: "board", "aria-label": "공개 카드" });
+  const potMain = h("div", { class: "pot num" });
+  const potSide = h("div", { class: "side-pots" });
+  const message = h("div", { class: "table-message", role: "status" });
+  const seatLayer = h("div", { class: "seats" });
+  const fx = h("div", { class: "fx" });
+  const felt = h("div", { class: "felt" }, h("div", { class: "center" }, potMain, board, potSide, message));
+  const stage = h("div", { class: "stage" }, felt, seatLayer, fx);
+  const connection = h("div", { class: "connection", text: "연결 중…" });
+  const notice = h("div", { class: "notice" });
+  const controls = h("div", { class: "controls" });
+  const emoteBar = h(
+    "div",
+    { class: "emote-bar", hidden: true },
+    EMOTES.map((emoji, id) => h("button", { type: "button", text: emoji, onclick: () => send({ t: "emote", id }) })),
+  );
+
+  root.replaceChildren(
+    h(
+      "main",
+      { class: "table-page" },
+      h(
+        "header",
+        { class: "topbar" },
+        h("button", { class: "ghost", text: "나가기", onclick: () => leave() }),
+        title,
+        h(
+          "nav",
+          {},
+          h("button", { class: "ghost", text: "4색", "aria-label": "4색 덱 전환", onclick: toggleFourColor }),
+          h("button", { class: "ghost", text: "🙂", "aria-label": "이모티콘", onclick: () => (emoteBar.hidden = !emoteBar.hidden) }),
+        ),
+      ),
+      connection,
+      emoteBar,
+      stage,
+      notice,
+      controls,
+    ),
+  );
+
+  const send = (m: ClientMessage) => channel.send(m);
+
+  const leave = () => {
+    if (!view) return go("/");
+    const inHand = view.street !== "waiting" && view.street !== "complete";
+    const warning = view.mode === "ai" ? "나가면 AI 대전이 끝납니다." : "";
+    // 브라우저 확인창 대신 같은 버튼을 한 번 더 누르는 방식
+    if (inHand && !leaving) {
+      leaving = true;
+      toast(`${warning} 진행 중인 핸드는 폴드됩니다. 나가려면 한 번 더 누르세요.`.trim());
+      later(() => (leaving = false), 3000);
+      return;
+    }
+    leaving = true;
+    send({ t: "leave" });
+    later(() => go("/"), 1500);
+  };
+
+  const sendAction = (action: Action) => {
+    if (!view?.you.legal) return;
+    const key = `${view.handNo}:${view.actionSeq}`;
+    if (sentKey === key) return;
+    sentKey = key;
+    send({ t: "action", handNo: view.handNo, seq: view.actionSeq, action });
+    controls.querySelectorAll("button").forEach((b) => (b.disabled = true));
+  };
+
+  /** 내 자리가 항상 아래 가운데(pos-0)에 오게 돌린다 */
+  const position = (seat: number) => (seat - view!.you.seat + MAX_SEATS) % MAX_SEATS;
+
+  const seatEl = (s: SeatView, winners: Map<number, number>, best: Set<Card>, revealDelay: number): HTMLElement => {
+    const v = view!;
+    const mine = s.seat === v.you.seat;
+    const winAmount = winners.get(s.seat);
+    const handName = v.result?.hands.find((x) => x.seat === s.seat)?.name;
+    const classes = [
+      "seat",
+      `pos-${position(s.seat)}`,
+      mine ? "mine" : "",
+      s.status,
+      v.turn?.seat === s.seat ? "turn" : "",
+      winAmount !== undefined ? "winner" : "",
+      s.connected ? "" : "offline",
+    ];
+    let label = "";
+    if (winAmount !== undefined) label = `+${chips(winAmount)}`;
+    else if (!s.connected) label = "연결 끊김";
+    else if (s.status === "sitout") label = "자리 비움";
+    else if (s.status === "allin") label = "올인";
+    else if (s.lastAction) label = ACTION_TEXT[s.lastAction.action];
+    else if (s.status === "waiting" && v.street !== "waiting") label = "다음 핸드부터";
+
+    let hole: HTMLElement[] = [];
+    if (s.cards) hole = s.cards.map((c) => cardEl(c, best.size ? (best.has(c) ? "best" : "dim") : ""));
+    else if (s.hasCards) hole = [cardBack(), cardBack()];
+
+    const el = h(
+      "div",
+      { class: classes.filter(Boolean).join(" ") },
+      h("div", { class: `hole ${s.status === "folded" ? "folded" : ""}` }, hole),
+      h(
+        "div",
+        { class: "plate" },
+        h("div", { class: "ring" }),
+        h("div", { class: "name" }, v.button === s.seat ? h("span", { class: "dealer", text: "D", title: "딜러 버튼" }) : null, s.name, s.isBot ? h("span", { class: "tag", text: "AI" }) : null),
+        h("div", { class: "stack-chips num", text: chips(s.stack) }),
+        h("div", { class: "label", text: label }),
+        handName && winAmount !== undefined ? h("div", { class: "hand-name", text: handName }) : null,
+      ),
+      s.bet > 0 ? h("div", { class: "bet num", text: chips(s.bet) }) : null,
+    );
+    el.dataset.seat = String(s.seat);
+    if (winAmount !== undefined) el.style.setProperty("--reveal-delay", `${revealDelay}ms`);
+    return el;
+  };
+
+  const flyChips = (winners: Map<number, number>, delay: number) => {
+    for (const [seat, amount] of winners) {
+      later(() => {
+        const target = seatLayer.querySelector(`[data-seat="${seat}"] .plate`);
+        if (!target) return;
+        const from = potMain.getBoundingClientRect();
+        const to = target.getBoundingClientRect();
+        const origin = stage.getBoundingClientRect();
+        const chip = h("div", { class: "flying-chip num", text: chips(amount) });
+        chip.style.left = `${from.left + from.width / 2 - origin.left}px`;
+        chip.style.top = `${from.top + from.height / 2 - origin.top}px`;
+        fx.append(chip);
+        const dx = to.left + to.width / 2 - (from.left + from.width / 2);
+        const dy = to.top + to.height / 2 - (from.top + from.height / 2);
+        const duration = matchMedia("(prefers-reduced-motion: reduce)").matches ? 1 : 700;
+        chip.animate(
+          [
+            { transform: "translate(-50%, -50%)", opacity: 1 },
+            { transform: `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))`, opacity: 0.2 },
+          ],
+          { duration, easing: "ease-in-out", fill: "forwards" },
+        ).onfinish = () => chip.remove();
+      }, delay + 500);
+    }
+  };
+
+  const paint = () => {
+    const v = view!;
+    title.textContent = `${v.mode === "ai" ? "AI 대전" : "매칭 대전"} · ${blindText(v.level)}${v.handNo ? ` · #${v.handNo}` : ""}`;
+
+    // 새로 깔리는 카드에만 애니메이션
+    const previous = lastBoard.handNo === v.handNo ? lastBoard.count : 0;
+    const fresh = Math.max(0, v.board.length - previous);
+    const revealDelay = fresh > 1 && v.result ? fresh * DEAL_STAGGER_MS : 0;
+    lastBoard = { handNo: v.handNo, count: v.board.length };
+
+    const winners = new Map(v.result?.winners.map((w) => [w.seat, w.amount]) ?? []);
+    // 메인 팟 승자의 족보 5장을 강조
+    const mainWinner = v.result?.pots[0]?.winners[0]?.seat;
+    const best = new Set<Card>(v.result?.hands.find((x) => x.seat === mainWinner)?.best ?? []);
+
+    const slots: HTMLElement[] = [];
+    for (let i = 0; i < 5; i++) {
+      const card = v.board[i];
+      if (card === undefined) {
+        slots.push(h("div", { class: "card slot" }));
+        continue;
+      }
+      const el = cardEl(card, [i >= previous ? "dealt" : "", best.size ? (best.has(card) ? "best" : "dim") : ""].join(" "));
+      if (i >= previous) el.style.animationDelay = `${(i - previous) * DEAL_STAGGER_MS}ms`;
+      slots.push(el);
+    }
+    board.replaceChildren(...slots);
+
+    potMain.textContent = v.potTotal > 0 ? `팟 ${chips(v.potTotal)}` : "";
+    const shownPots = v.pots.length > 1 ? v.pots : (v.result?.pots.length ?? 0) > 1 ? v.result!.pots : [];
+    potSide.replaceChildren(
+      ...shownPots.map((p, i) => h("span", { class: "num", text: `${i === 0 ? "메인" : `사이드 ${i}`} ${chips(p.amount)}` })),
+    );
+
+    if (v.result) {
+      const names = v.result.winners.map((w) => v.seats.find((s) => s.seat === w.seat)?.name ?? "");
+      const handName = v.result.hands.find((x) => x.seat === mainWinner)?.name;
+      message.textContent = `${names.filter(Boolean).join(", ")} 승리${handName ? ` · ${handName}` : ""}`;
+      message.style.animationDelay = `${revealDelay}ms`;
+      message.classList.add("result");
+    } else {
+      message.classList.remove("result");
+      message.textContent = v.street === "waiting" ? (v.seats.length < 2 ? "다른 플레이어를 기다리는 중" : "곧 시작합니다") : "";
+    }
+
+    const rows: HTMLElement[] = v.seats.map((s) => seatEl(s, winners, best, revealDelay));
+    for (let i = 0; i < MAX_SEATS; i++) {
+      const seat = (v.you.seat + i) % MAX_SEATS;
+      if (!v.seats.some((s) => s.seat === seat)) rows.push(h("div", { class: `seat empty pos-${i}` }, h("div", { class: "plate" }, "빈 자리")));
+    }
+    seatLayer.replaceChildren(...rows);
+
+    if (v.result && celebratedHand !== v.handNo) {
+      celebratedHand = v.handNo;
+      flyChips(winners, revealDelay);
+    }
+
+    paintControls();
+    tick();
+  };
+
+  // ───────── 행동 버튼 ─────────
+
+  const raiseControls = (legal: LegalActions): { quick: HTMLElement; button: HTMLButtonElement } => {
+    const v = view!;
+    const me = v.seats.find((s) => s.seat === v.you.seat)!;
+    const { minRaiseTo: min, maxRaiseTo: max } = legal;
+    const isBet = me.bet + legal.callAmount === 0;
+    let amount = min;
+    const clamp = (n: number) => Math.min(max, Math.max(min, Math.round(n)));
+    /** 콜한 뒤의 팟을 기준으로 한 레이즈 총액 */
+    const potSized = (fraction: number) => clamp(me.bet + legal.callAmount + fraction * (v.potTotal + legal.callAmount));
+
+    const button = h("button", { class: "primary action" });
+    const slider = h("input", { type: "range", min: String(min), max: String(max), step: "1", value: String(min), disabled: min === max, "aria-label": "레이즈 금액" });
+    const input = h("input", { type: "number", class: "num", min: String(min), max: String(max), inputMode: "numeric", "aria-label": "레이즈 금액 직접 입력" });
+    const set = (n: number, source?: HTMLInputElement) => {
+      amount = clamp(n);
+      if (source !== slider) slider.value = String(amount);
+      if (source !== input) input.value = String(amount);
+      button.textContent = `${amount === max ? "올인" : isBet ? "벳" : "레이즈"} ${chips(amount)}`;
+    };
+    slider.addEventListener("input", () => set(Number(slider.value), slider));
+    input.addEventListener("input", () => set(Number(input.value), input));
+    input.addEventListener("change", () => set(Number(input.value)));
+    button.addEventListener("click", () => sendAction({ type: isBet ? "bet" : "raise", amount }));
+    set(min);
+
+    const quick = h(
+      "div",
+      { class: "raise-panel" },
+      h(
+        "div",
+        { class: "quick" },
+        h("button", { type: "button", text: "½팟", onclick: () => set(potSized(0.5)) }),
+        h("button", { type: "button", text: "¾팟", onclick: () => set(potSized(0.75)) }),
+        h("button", { type: "button", text: "팟", onclick: () => set(potSized(1)) }),
+        h("button", { type: "button", text: "올인", onclick: () => set(max) }),
+      ),
+      h("div", { class: "slider-row" }, slider, input),
+    );
+    return { quick, button };
+  };
+
+  const preCheckbox = (value: Exclude<PreAction, null>, text: string): HTMLElement => {
+    const box = h("input", { type: "checkbox", checked: preAction === value });
+    box.addEventListener("change", () => {
+      preAction = box.checked ? value : null;
+      controlsKey = "";
+      paintControls();
+    });
+    return h("label", { class: "pre" }, box, text);
+  };
+
+  function paintControls(): void {
+    const v = view!;
+    const legal = v.you.legal;
+    const me = v.seats.find((s) => s.seat === v.you.seat)!;
+    if (preHand !== v.handNo) {
+      preHand = v.handNo;
+      preAction = null;
+    }
+
+    if (legal && preAction && !v.you.sittingOut) {
+      const action: Action = legal.canCheck ? { type: "check" } : { type: preAction === "callany" ? "call" : "fold" };
+      preAction = null;
+      controlsKey = "";
+      controls.replaceChildren();
+      later(() => sendAction(action), 250);
+      return;
+    }
+
+    const waiting = !legal && me.hasCards && me.status === "playing" && !v.result && v.street !== "waiting";
+    // 슬라이더를 만지는 중에 다른 소식이 와도 버튼을 다시 만들지 않는다
+    const key = legal ? `turn:${v.handNo}:${v.actionSeq}:${legal.canRaise}` : waiting ? "pre" : "idle";
+    if (key === controlsKey) return;
+    controlsKey = key;
+
+    if (legal) {
+      const buttons = h(
+        "div",
+        { class: "action-row" },
+        h("button", { class: "action", text: "폴드", onclick: () => sendAction({ type: "fold" }) }),
+        legal.canCheck
+          ? h("button", { class: "action", text: "체크", onclick: () => sendAction({ type: "check" }) })
+          : h("button", { class: "action", text: `콜 ${chips(legal.callAmount)}`, onclick: () => sendAction({ type: "call" }) }),
+      );
+      if (legal.canRaise) {
+        const raise = raiseControls(legal);
+        buttons.append(raise.button);
+        controls.replaceChildren(raise.quick, buttons);
+      } else controls.replaceChildren(buttons);
+    } else if (waiting) {
+      controls.replaceChildren(h("div", { class: "pre-row" }, preCheckbox("checkfold", "체크/폴드"), preCheckbox("callany", "아무거나 콜")));
+    } else controls.replaceChildren();
+  }
+
+  /** 남은 시간 링, 알림줄처럼 시간이 지나면 바뀌는 것 */
+  function tick(): void {
+    const v = view;
+    if (!v) return;
+    const now = Date.now() + clockOffset;
+    const turnSeat = v.turn ? seatLayer.querySelector<HTMLElement>(`[data-seat="${v.turn.seat}"]`) : null;
+    let bankText = "";
+    if (v.turn && turnSeat) {
+      const { startedAt, baseDeadline, deadline } = v.turn;
+      const usingBank = now > baseDeadline && deadline > baseDeadline;
+      const fraction = usingBank
+        ? (deadline - now) / TIMING.timebankMaxMs
+        : (baseDeadline - now) / Math.max(1, baseDeadline - startedAt);
+      turnSeat.style.setProperty("--time", String(Math.max(0, Math.min(1, fraction))));
+      turnSeat.classList.toggle("bank", usingBank);
+      if (v.turn.seat === v.you.seat && v.you.legal) {
+        const left = Math.max(0, Math.ceil(((usingBank ? deadline : baseDeadline) - now) / 1000));
+        bankText = usingBank ? `타임뱅크 ${left}초` : `내 차례 ${left}초`;
+      }
+    }
+
+    const wanted: { key: string; build: () => HTMLElement }[] = [];
+    if (v.you.sittingOut) {
+      wanted.push({ key: "sitin", build: () => h("button", { class: "primary", text: "자리 비움 중 · 복귀하기", onclick: () => send({ t: "sitin" }) }) });
+    }
+    if (v.fillBotsAt !== null && now >= v.fillBotsAt) {
+      wanted.push({ key: "fill", build: () => h("button", { text: "AI로 빈자리 채우기", onclick: () => send({ t: "fillbots" }) }) });
+    }
+    if (bankText) wanted.push({ key: "time", build: () => h("span", { class: "time-left" }) });
+    // 버튼을 매번 새로 만들면 누르는 순간 사라질 수 있어, 구성이 바뀔 때만 교체
+    const keys = wanted.map((w) => w.key).join();
+    if (notice.dataset.keys !== keys) {
+      notice.dataset.keys = keys;
+      notice.replaceChildren(...wanted.map((w) => w.build()));
+    }
+    const time = notice.querySelector(".time-left");
+    if (time) time.textContent = bankText;
+  }
+
+  const showEmote = (seat: number, id: number) => {
+    const target = seatLayer.querySelector(`[data-seat="${seat}"] .plate`);
+    if (!target) return;
+    const to = target.getBoundingClientRect();
+    const origin = stage.getBoundingClientRect();
+    const bubble = h("div", { class: "emote-bubble", text: EMOTES[id] });
+    bubble.style.left = `${to.left + to.width / 2 - origin.left}px`;
+    bubble.style.top = `${to.top - origin.top}px`;
+    fx.append(bubble);
+    later(() => bubble.remove(), 2200);
+  };
+
+  const finished = (reason: CloseReason) => {
+    channel.close();
+    controls.replaceChildren();
+    notice.replaceChildren();
+    connection.hidden = true;
+    view = null;
+    if (leaving) return go("/");
+    overlay ??= showOverlay("게임 종료", CLOSE_TEXT[reason], "로비로", () => go("/"));
+  };
+
+  const channel = openChannel<ServerMessage>(`/ws/table/${tableId}`, {
+    message: (m) => {
+      if (m.t === "state") {
+        checkVersion(m.minClientVersion);
+        view = m.view;
+        clockOffset = m.view.serverNow - Date.now();
+        paint();
+      } else if (m.t === "emote") showEmote(m.seat, m.id);
+      else if (m.t === "closed") finished(m.reason);
+      else {
+        // 같은 요청이 두 번 도착한 경우는 알리지 않는다
+        if (m.message !== "이미 지난 요청입니다") toast(m.message);
+        sentKey = "";
+        controlsKey = "";
+        if (view) paintControls();
+      }
+    },
+    status: (connected) => {
+      connection.hidden = connected;
+      connection.textContent = "연결이 끊겼습니다. 다시 연결하는 중…";
+      if (connected) {
+        sentKey = "";
+        controlsKey = "";
+      }
+    },
+    ended: (code) => {
+      if (overlay) return;
+      if (code === 4001) {
+        overlay = showOverlay("다른 창에서 접속했습니다", "이 창의 연결은 종료됐습니다.", "여기서 이어하기", () => location.reload());
+      } else finished("closed");
+    },
+  });
+
+  const interval = window.setInterval(tick, 200);
+
+  return () => {
+    clearInterval(interval);
+    for (const id of timers) clearTimeout(id);
+    channel.close();
+    overlay?.remove();
+  };
+};

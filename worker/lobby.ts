@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { DIFFICULTIES, type Difficulty, type MeInfo, type QueueServerMessage, type TableMode } from "../shared/protocol.ts";
-import { AUTH, BOT, CHIPS, MATCH, MAX_SEATS, buyinRange, isLevel } from "../shared/rules.ts";
+import { AUTH, BOT, CHIPS, MATCH, MAX_SEATS, MIN_CLIENT_VERSION, buyinRange, isLevel } from "../shared/rules.ts";
 import { hashPassword, randomHex, safeEqual, sha256Hex } from "./crypto.ts";
 import type { HandReport } from "./room.ts";
 import type { SeatRequest } from "./table.ts";
@@ -220,6 +220,7 @@ export class Lobby extends DurableObject<Env> {
       nickname: user.nickname,
       balance: user.balance,
       isAdmin: user.is_admin === 1,
+      minClientVersion: MIN_CLIENT_VERSION,
       seat: seat ? { tableId: seat.table_id, mode: seat.mode, level: seat.level, chips: seat.chips } : null,
     };
   }

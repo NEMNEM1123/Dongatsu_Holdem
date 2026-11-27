@@ -1,45 +1,37 @@
-import type { MeInfo } from "../shared/protocol.ts";
-import { api, ApiError } from "./api.ts";
-import { chips, h, toast } from "./dom.ts";
+import "./styles.css";
+import { ApiError } from "./api.ts";
+import { go, type View } from "./app.ts";
+import { applyDeckSetting } from "./cards.ts";
+import { h, toast } from "./dom.ts";
+import { authView } from "./views/auth.ts";
+import { lobbyView } from "./views/lobby.ts";
+import { tableView } from "./views/table.ts";
 
 const root = document.getElementById("app")!;
+const routes: Record<string, View> = { "": lobbyView, login: authView, table: tableView };
 
-function showAuth(): void {
-  const nickname = h("input", { placeholder: "닉네임", autocomplete: "username", maxLength: 12 });
-  const password = h("input", { placeholder: "비밀번호", type: "password", autocomplete: "current-password" });
-  const submit = async (path: "login" | "register") => {
-    try {
-      await api(path, { nickname: nickname.value.trim(), password: password.value });
-      await start();
-    } catch (error) {
-      toast((error as Error).message);
-    }
-  };
-  root.replaceChildren(
-    h(
-      "form",
-      { onsubmit: (e: Event) => (e.preventDefault(), void submit("login")) },
-      h("h1", { text: "돈까스 홀덤" }),
-      nickname,
-      password,
-      h("button", { type: "submit", text: "로그인" }),
-      h("button", { type: "button", text: "가입하기", onclick: () => void submit("register") }),
-    ),
-  );
-}
+let cleanup: (() => void) | void;
+let navigation = 0;
 
-async function start(): Promise<void> {
+async function route(): Promise<void> {
+  const current = ++navigation;
+  cleanup?.();
+  cleanup = undefined;
+  const [, name = "", param = ""] = location.hash.slice(1).split("/");
+  const view = routes[name] ?? lobbyView;
   try {
-    const me = await api<MeInfo>("me");
-    root.replaceChildren(
-      h("h1", { text: "돈까스 홀덤" }),
-      h("p", { text: `${me.nickname} · 잔고 ${chips(me.balance)}` }),
-      h("button", { text: "로그아웃", onclick: () => void api("logout", {}).then(showAuth) }),
-    );
+    const result = await view(root, param);
+    // 그리는 사이에 다른 화면으로 넘어갔으면 바로 정리
+    if (current !== navigation) result?.();
+    else cleanup = result;
   } catch (error) {
-    if (error instanceof ApiError && error.status === 401) showAuth();
-    else toast((error as Error).message);
+    if (current !== navigation) return;
+    if (error instanceof ApiError && error.status === 401) return go("/login");
+    toast((error as Error).message);
+    root.replaceChildren(h("main", { class: "page" }, h("button", { text: "다시 시도", onclick: () => void route() })));
   }
 }
 
-void start();
+applyDeckSetting();
+window.addEventListener("hashchange", () => void route());
+void route();
