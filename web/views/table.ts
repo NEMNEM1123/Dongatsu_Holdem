@@ -224,9 +224,13 @@ export const tableView: View = (root, tableId) => {
     );
 
     if (v.result) {
-      const names = v.result.winners.map((w) => v.seats.find((s) => s.seat === w.seat)?.name ?? "");
+      // 메인 팟 승자만 이름으로 적는다. 사이드 팟 승자는 자리의 +금액으로 보인다.
+      const main = v.result.pots[0]?.winners ?? [];
+      const names = main.map((w) => v.seats.find((s) => s.seat === w.seat)?.name ?? "").filter(Boolean);
+      const others = v.result.winners.length - main.length;
       const handName = v.result.hands.find((x) => x.seat === mainWinner)?.name;
-      message.textContent = `${names.filter(Boolean).join(", ")} 승리${handName ? ` · ${handName}` : ""}`;
+      const who = names.length > 2 ? `${names.length}명이 나눠` : names.join(", ");
+      message.textContent = `${who} 승리${others > 0 ? ` 외 ${others}명` : ""}${handName ? ` · ${handName}` : ""}`;
       message.style.animationDelay = `${revealDelay}ms`;
       message.classList.add("result");
     } else {
