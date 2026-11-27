@@ -90,6 +90,9 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
   if (route === "GET /api/rooms") return json(await lobby.rooms());
   if (route === "POST /api/rooms") return valueOf(await lobby.createRoom(user.id, await readBody(request)));
   if (route === "POST /api/rooms/join") return valueOf(await lobby.joinRoom(user.id, await readBody(request)));
+  if (route === "POST /api/rooms/watch") return valueOf(await lobby.watchRoom(user.id, await readBody(request)));
+  if (route === "POST /api/job/start") return valueOf(await lobby.startJob(user.id));
+  if (route === "POST /api/job/finish") return valueOf(await lobby.finishJob(user.id));
   if (route === "POST /api/daily") return valueOf(await lobby.claimDaily(user.id));
   if (route === "GET /api/leaderboard") return json(await lobby.leaderboard());
   if (route === "GET /api/records") return json(await lobby.myRecords(user.id));

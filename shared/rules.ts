@@ -1,8 +1,8 @@
 /** 게임 수치는 전부 이 파일에 모은다. */
 
 /** 클라이언트 빌드에 박히는 버전. 서버의 MIN_CLIENT_VERSION보다 낮으면 새로고침을 유도한다. */
-export const CLIENT_VERSION = 2;
-export const MIN_CLIENT_VERSION = 2;
+export const CLIENT_VERSION = 3;
+export const MIN_CLIENT_VERSION = 3;
 
 export const MAX_SEATS = 6;
 
@@ -56,6 +56,26 @@ export const ROOM = {
   passwordMax: 20,
   /** 목록에 보여주는 방 수 */
   listLimit: 50,
+  /** 방 만들 때 고를 수 있는 한 차례 제한 시간(초). 넘기면 타임뱅크를 쓴다 */
+  turnSecondsOptions: [10, 15, 20, 30, 60],
+  turnSecondsDefault: 20,
+  /** 한 방을 동시에 관전할 수 있는 인원 */
+  maxSpectators: 20,
+  /** 관전 허가를 기억하는 수 (새로고침·재접속용) */
+  spectatorPassLimit: 100,
+} as const;
+
+/** 알바(청소하기). 잔고가 CHIPS.brokeBelow 미만일 때만 일할 수 있다 */
+export const JOB = {
+  reward: 1_000,
+  /** 닦아야 하는 얼룩 수 */
+  stains: 12,
+  /** 얼룩 하나를 지우는 데 필요한 문지르기 횟수 */
+  scrubsPerStain: 4,
+  /** 이보다 빨리 끝냈다는 요청은 서버가 받지 않는다 */
+  minMs: 12_000,
+  /** 시작하고 이 시간이 지나면 다시 시작해야 한다 */
+  expireMs: 10 * 60_000,
 } as const;
 
 export const CHIPS = {
@@ -83,6 +103,13 @@ export const BOT = {
   simulationsNormal: 300,
   simulationsHard: 400,
   names: ["등심", "안심", "치즈", "생선까스", "왕돈까스", "카레", "돈가츠동", "히레", "로스", "미소", "양배추", "단무지"],
+} as const;
+
+export const CHAT = {
+  maxLength: 100,
+  cooldownMs: 1_000,
+  /** 다시 접속하거나 새로 들어온 사람에게 보여줄 지난 대화 수. 플레이어와 관전자 대화를 따로 센다 */
+  historySize: 30,
 } as const;
 
 export const EMOTES = ["👍", "😂", "😮", "😭", "🔥", "🐷"] as const;

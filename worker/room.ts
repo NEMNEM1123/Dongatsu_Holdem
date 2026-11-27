@@ -17,8 +17,8 @@ import {
   type HandState,
   type Step,
 } from "../shared/engine.ts";
-import type { CloseReason, Difficulty, ResultView, SeatView, TableMode, TableView } from "../shared/protocol.ts";
-import { BLIND_LEVELS, BOT, BUYIN_MAX_BB, EMOTES, MAX_SEATS, ROOM, TIMING } from "../shared/rules.ts";
+import type { ChatLine, CloseReason, Difficulty, ResultView, SeatView, TableMode, TableView } from "../shared/protocol.ts";
+import { BLIND_LEVELS, BOT, BUYIN_MAX_BB, CHAT, EMOTES, MAX_SEATS, ROOM, TIMING } from "../shared/rules.ts";
 
 export interface RoomPlayer {
   seat: number;
@@ -29,6 +29,10 @@ export interface RoomPlayer {
   seatId: string | null;
   name: string;
   stack: number;
+  /** 가지고 앉은 칩. 다음 판에는 이보다 많이 들고 갈 수 없다. 예전 저장본에는 없다 */
+  buyin?: number;
+  /** 이번 판을 시작하며 잔고로 옮긴 칩 */
+  banked?: number;
   bot: Difficulty | null;
   connected: boolean;
   disconnectedAt: number | null;
@@ -38,6 +42,9 @@ export interface RoomPlayer {
   /** 이번 핸드가 끝나면 내보낸다 */
   leaving: CloseReason | null;
   lastEmoteAt: number;
+  lastChatAt?: number;
+  /** 이 번호의 판이 진행되는 동안에는 채팅할 수 없다 (판 중간에 들어온 사람) */
+  mutedHand?: number;
 }
 
 export interface HandReport {
@@ -68,6 +75,8 @@ export interface HandReport {
 
 export type Outbox =
   | { type: "cashout"; seatId: string; chips: number }
+  /** 바이인을 넘는 칩을 앉은 채로 잔고에 옮긴다 */
+  | { type: "excess"; seatId: string; chips: number; handNo: number }
   | { type: "report"; report: HandReport; requests: number }
   /** 방 목록에 보여줄 정보가 바뀜 */
   | { type: "room"; host: string; started: boolean; bots: number }
@@ -97,6 +106,12 @@ export interface RoomState {
   title?: string;
   locked?: boolean;
   hostUserId?: number | null;
+  /** 한 차례 제한 시간(초). 없으면 기본값 */
+  turnSeconds?: number;
+  /** 관전 허가를 받은 사람. 예전 저장본에는 없다 */
+  watchers?: { userId: number; connected: boolean; name?: string; lastChatAt?: number }[];
+  chat?: ChatLine[];
+  nextChatId?: number;
   /** 방장이 시작하기 전. 없으면(AI 대전) 바로 진행한다 */
   waiting?: boolean;
   /** 마지막으로 Lobby에 알린 방 정보 */
@@ -119,16 +134,20 @@ export interface Deps {
 export interface Output {
   events: HandEvent[];
   kicked: { userId: number; reason: CloseReason }[];
+  /** 내보낼 관전자 */
+  dismissed: { userId: number; reason: CloseReason }[];
   emotes: { seat: number; id: number }[];
+  chats: ChatLine[];
   changed: boolean;
 }
 
-const emptyOutput = (): Output => ({ events: [], kicked: [], emotes: [], changed: false });
+const emptyOutput = (): Output => ({ events: [], kicked: [], dismissed: [], emotes: [], chats: [], changed: false });
 
 export interface RoomOptions {
   title: string;
   locked: boolean;
   hostUserId: number;
+  turnSeconds?: number;
 }
 
 export function createRoomState(opts: {
@@ -215,6 +234,7 @@ export class Room {
   ): RoomPlayer {
     return {
       ...fields,
+      buyin: fields.stack,
       connected: fields.bot !== null,
       disconnectedAt: fields.bot !== null ? null : this.now,
       sitOutSince: null,
@@ -234,9 +254,62 @@ export class Room {
     this.state.players.push(
       this.newPlayer({ seat, id: `u:${info.userId}`, userId: info.userId, seatId: info.seatId, name: info.name, stack: info.chips, bot: null }),
     );
+    // 앉은 사람은 더 이상 관전할 수 없다
+    this.removeWatcher(info.userId, "joined");
+    // 방금까지 관전하며 모두의 패를 봤을 수 있으므로, 진행 중인 판에 대해서는 말할 수 없다
+    if (this.handRunning) this.playerByUser(info.userId)!.mutedHand = this.state.handNo;
     this.afterSeatChange();
     if (this.state.waiting) this.keepSeatForHuman();
     return true;
+  }
+
+  // ───────── 관전 ─────────
+
+  private spectatorCount(exceptUserId?: number): number {
+    return (this.state.watchers ?? []).filter((w) => w.connected && w.userId !== exceptUserId).length;
+  }
+
+  /** 관전 허가. 비밀번호 확인은 Lobby가 먼저 한다. 앉아 있는 사람은 받을 수 없다 */
+  allowWatcher(userId: number, name = "관전자"): boolean {
+    const { state } = this;
+    if (state.mode !== "room" || state.closed || state.closing || this.playerByUser(userId)) return false;
+    if (this.spectatorCount(userId) >= ROOM.maxSpectators) return false;
+    const watchers = (state.watchers ??= []);
+    if (!watchers.some((w) => w.userId === userId)) {
+      if (watchers.length >= ROOM.spectatorPassLimit) {
+        const idle = watchers.findIndex((w) => !w.connected);
+        if (idle >= 0) watchers.splice(idle, 1);
+      }
+      watchers.push({ userId, connected: false, name });
+      this.out.changed = true;
+    }
+    return true;
+  }
+
+  isWatcher(userId: number): boolean {
+    return !this.state.closed && !this.playerByUser(userId) && !!this.state.watchers?.some((w) => w.userId === userId);
+  }
+
+  watcherConnect(userId: number): boolean {
+    if (!this.isWatcher(userId) || this.spectatorCount(userId) >= ROOM.maxSpectators) return false;
+    this.state.watchers!.find((w) => w.userId === userId)!.connected = true;
+    this.out.changed = true;
+    return true;
+  }
+
+  watcherDisconnect(userId: number): void {
+    const watcher = this.state.watchers?.find((w) => w.userId === userId);
+    if (!watcher?.connected) return;
+    watcher.connected = false;
+    this.out.changed = true;
+  }
+
+  removeWatcher(userId: number, reason: CloseReason = "left"): void {
+    const index = this.state.watchers?.findIndex((w) => w.userId === userId) ?? -1;
+    if (index < 0) return;
+    this.state.watchers!.splice(index, 1);
+    this.out.dismissed.push({ userId, reason });
+    this.out.changed = true;
   }
 
   addBots(count: number, difficulty: Difficulty = this.state.difficulty): number {
@@ -397,6 +470,43 @@ export class Room {
     // 가장 나중에 들어온 AI부터
     this.remove(this.state.players.filter((p) => p.bot !== null).at(-1)!, "left");
     return null;
+  }
+
+  /** 거부하면 이유를 돌려준다. 관전자의 말은 관전자에게만 간다 */
+  chat(userId: number, text: unknown, spectator = false): string | null {
+    if (this.state.mode !== "room" || this.state.closed) return "채팅할 수 없는 테이블입니다";
+    const player = spectator ? undefined : this.playerByUser(userId);
+    const watcher = spectator && this.isWatcher(userId) ? this.state.watchers!.find((w) => w.userId === userId) : undefined;
+    const sender = player ?? watcher;
+    if (!sender || player?.leaving) return "채팅할 수 없습니다";
+    // 줄바꿈·제어 문자·글자 방향을 바꾸는 문자는 공백으로
+    const clean = typeof text === "string" ? text.replace(/[\p{Cc}\u2028-\u202e\u2066-\u2069\s]+/gu, " ").trim() : "";
+    if (!clean) return "내용을 입력하세요";
+    if (clean.length > CHAT.maxLength) return `채팅은 ${CHAT.maxLength}자까지입니다`;
+    if (player && this.handRunning && player.mutedHand === this.state.handNo) return "판 중간에 들어와서, 다음 판부터 채팅할 수 있습니다";
+    if (this.now - (sender.lastChatAt ?? 0) < CHAT.cooldownMs) return "조금 천천히 보내 주세요";
+    sender.lastChatAt = this.now;
+    this.state.nextChatId = (this.state.nextChatId ?? 0) + 1;
+    const line: ChatLine = {
+      id: this.state.nextChatId,
+      name: player ? player.name : (watcher!.name ?? "관전자"),
+      seat: player ? player.seat : null,
+      spectator,
+      text: clean,
+    };
+    const all = [...(this.state.chat ?? []), line];
+    // 한쪽이 많이 말해도 다른 쪽의 대화가 밀려나지 않게 따로 자른다
+    const kept = new Set(
+      [false, true].flatMap((side) => all.filter((l) => l.spectator === side).slice(-CHAT.historySize)),
+    );
+    this.state.chat = all.filter((l) => kept.has(l));
+    this.out.chats.push(line);
+    return null;
+  }
+
+  /** 이 사람에게 보여도 되는 지난 대화 */
+  chatLog(spectator: boolean): ChatLine[] {
+    return (this.state.chat ?? []).filter((l) => spectator || !l.spectator);
   }
 
   emote(userId: number, id: unknown): void {
@@ -581,9 +691,24 @@ export class Room {
     else this.state.nextHandAt ??= this.now + delayMs;
   }
 
+  /**
+   * 딴 칩 중 바이인을 넘는 만큼은 새 판에 들고 가지 않는다.
+   * 결과 화면에는 딴 금액이 그대로 보이도록 다음 판을 시작할 때 옮긴다. 봇의 초과분은 그냥 없앤다.
+   */
+  private trimStacks(handNo: number): void {
+    for (const p of this.state.players) {
+      const excess = Math.max(0, p.stack - (p.buyin ?? this.blinds.bb * BUYIN_MAX_BB));
+      p.banked = excess;
+      if (!excess) continue;
+      p.stack -= excess;
+      if (p.seatId !== null) this.state.outbox.push({ type: "excess", seatId: p.seatId, chips: excess, handNo });
+    }
+  }
+
   private deal(): void {
     this.state.nextHandAt = null;
     if (this.handRunning || !this.canStart()) return;
+    this.trimStacks(this.state.handNo + 1);
     const players = this.eligible();
     const previous = this.state.button;
     const button =
@@ -638,7 +763,8 @@ export class Room {
       return;
     }
     this.state.botActAt = null;
-    const base = now + (player.sitOutSince === null ? TIMING.actionMs : 1_000);
+    const actionMs = this.state.turnSeconds === undefined ? TIMING.actionMs : this.state.turnSeconds * 1_000;
+    const base = now + (player.sitOutSince === null ? actionMs : 1_000);
     const bank = player.sitOutSince === null ? player.timebankMs : 0;
     this.state.turn = { seat, startedAt: now, baseDeadline: base, deadline: base + bank };
   }
@@ -788,6 +914,7 @@ export class Room {
       if (!p.leaving) this.out.kicked.push({ userId: p.userId!, reason });
     }
     this.state.players = [];
+    for (const w of (this.state.watchers ?? []).slice()) this.removeWatcher(w.userId, reason);
     this.state.outbox.push({ type: "closed", requests: this.takeRequestEstimate() });
     this.out.changed = true;
   }
@@ -797,7 +924,16 @@ export class Room {
   /** userId에게 보여도 되는 정보만 담는다 */
   viewFor(userId: number): TableView | null {
     const me = this.playerByUser(userId);
-    if (!me) return null;
+    return me ? this.buildView(me) : null;
+  }
+
+  /** 관전자용: 모두의 패를 담는다. 남은 덱은 담지 않는다. 허가받은 관전자가 아니면 null */
+  watchViewFor(userId: number): TableView | null {
+    return this.isWatcher(userId) ? this.buildView(null) : null;
+  }
+
+  /** me가 null이면 관전자 */
+  private buildView(me: RoomPlayer | null): TableView {
     const { state } = this;
     const hand = state.hand;
     const result = hand?.result ?? null;
@@ -808,7 +944,7 @@ export class Room {
       .map((p) => {
         const hp = this.inHand(p);
         const shown = result?.reveals.find((r) => r.seat === hp?.seat);
-        const cards = hp ? (p === me ? hp.hole : shown ? shown.cards : null) : null;
+        const cards = hp ? (me === null || p === me ? hp.hole : shown ? shown.cards : null) : null;
         let status: SeatView["status"] = "waiting";
         if (hp) status = hp.folded ? "folded" : hp.allIn && this.handRunning ? "allin" : "playing";
         if (p.sitOutSince !== null && !(hp && this.handRunning && !hp.folded)) status = "sitout";
@@ -826,7 +962,7 @@ export class Room {
         };
       });
 
-    const myTurn = this.handRunning && hand!.toAct === me.seat && !!this.inHand(me);
+    const myTurn = !!me && this.handRunning && hand!.toAct === me.seat && !!this.inHand(me);
     let resultView: ResultView | null = null;
     if (result) {
       const totals = new Map<number, number>();
@@ -840,7 +976,7 @@ export class Room {
       };
     }
 
-    const host = me.userId === state.hostUserId;
+    const host = !!me && me.userId === state.hostUserId;
     const room: TableView["room"] =
       state.title === undefined
         ? null
@@ -849,6 +985,8 @@ export class Room {
             locked: !!state.locked,
             waiting: !!state.waiting,
             hostSeat: state.players.find((p) => p.userId === state.hostUserId)?.seat ?? null,
+            turnSeconds: state.turnSeconds ?? TIMING.actionMs / 1000,
+            spectators: this.spectatorCount(),
             canStart: host && this.canStartRoom(),
             canAddBot: host && this.canAddBot(),
             canRemoveBot: host && this.canRemoveBot(),
@@ -865,10 +1003,11 @@ export class Room {
       potTotal: hand && this.handRunning ? hand.players.reduce((sum, p) => sum + p.committed, 0) : 0,
       button: hand ? hand.button : null,
       seats,
-      you: {
+      you: me && {
         seat: me.seat,
         sittingOut: me.sitOutSince !== null,
         timebankMs: me.timebankMs,
+        banked: me.banked ?? 0,
         legal: myTurn ? legalActions(hand!) : null,
       },
       actionSeq: hand?.actionSeq ?? 0,

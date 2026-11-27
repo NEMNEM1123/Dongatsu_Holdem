@@ -9,10 +9,11 @@ import { authView } from "./views/auth.ts";
 import { feedbackView } from "./views/feedback.ts";
 import { lobbyView } from "./views/lobby.ts";
 import { recordsView } from "./views/records.ts";
-import { tableView } from "./views/table.ts";
+import { tableView, watchView } from "./views/table.ts";
+import { tutorialView } from "./views/tutorial.ts";
 
 const root = document.getElementById("app")!;
-const routes: Record<string, View> = { "": lobbyView, login: authView, table: tableView, records: recordsView, admin: adminView, feedback: feedbackView };
+const routes: Record<string, View> = { "": lobbyView, login: authView, table: tableView, watch: watchView, tutorial: tutorialView, records: recordsView, admin: adminView, feedback: feedbackView };
 
 let cleanup: (() => void) | void;
 let navigation = 0;

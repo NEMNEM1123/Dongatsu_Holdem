@@ -87,6 +87,6 @@ export class Harness {
   }
 
   cashedOut(): number {
-    return this.outbox.reduce((sum, m) => sum + (m.type === "cashout" ? m.chips : 0), 0);
+    return this.outbox.reduce((sum, m) => sum + (m.type === "cashout" || m.type === "excess" ? m.chips : 0), 0);
   }
 }

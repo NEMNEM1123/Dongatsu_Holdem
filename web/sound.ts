@@ -111,6 +111,6 @@ export function initSound(): void {
   document.addEventListener("click", (event) => {
     const button = (event.target as Element).closest("button");
     // 게임 행동 버튼은 서버가 확인한 행동 소리가 난다
-    if (button && !button.disabled && !button.closest(".action-row, .emote-bar")) play("click");
+    if (button && !button.disabled && !button.closest(".action-row, .emote-bar, .chat-form")) play("click");
   });
 }

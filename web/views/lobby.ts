@@ -1,17 +1,21 @@
 import type { Difficulty, Leaderboard, MeInfo, TableMode } from "../../shared/protocol.ts";
-import { BLIND_LEVELS, BOT, CHIPS, buyinRange } from "../../shared/rules.ts";
+import { BLIND_LEVELS, BOT, CHIPS, JOB, buyinRange } from "../../shared/rules.ts";
 import { api } from "../api.ts";
 import { checkVersion, go, type View } from "../app.ts";
 import { deckToggle } from "../cards.ts";
 import { chips, h, toast } from "../dom.ts";
 import { rankList } from "./records.ts";
 import { settingsButton } from "../settings.ts";
+import { createJobPanel } from "./job.ts";
 import { createRoomPanel } from "./rooms.ts";
+import { TUTORIAL_DONE_KEY } from "./tutorial.ts";
 
 const PREFS_KEY = "lobbyPrefs";
 
+type LobbyTab = TableMode | "job";
+
 interface Prefs {
-  mode: TableMode;
+  mode: LobbyTab;
   level: number;
   bots: number;
   difficulty: Difficulty;
@@ -22,7 +26,7 @@ const loadPrefs = (): Prefs => {
   try {
     const prefs = { ...defaults, ...(JSON.parse(localStorage.getItem(PREFS_KEY) ?? "{}") as Partial<Prefs>) };
     // 예전에 저장한 "빠른 매칭"은 방으로 바꾼다
-    if (prefs.mode !== "ai") prefs.mode = "room";
+    if (prefs.mode !== "ai" && prefs.mode !== "job") prefs.mode = "room";
     return prefs;
   } catch {
     return defaults;
@@ -44,6 +48,7 @@ export function buyinField(level: number, balance: number, current: number, onCh
     "label",
     { class: "field" },
     h("span", { class: "label" }, "바이인 ", label),
+    h("small", { class: "muted", text: "매 판 이 금액까지만 들고 갑니다. 넘게 딴 칩은 다음 판이 시작될 때 잔고로 들어갑니다." }),
     h("input", {
       type: "range",
       min: String(range.min),
@@ -93,6 +98,34 @@ export function segmented<T extends string | number>(
   );
 }
 
+/** 화면의 큰 구역을 나누는 탭 */
+export function tabBar<T extends string>(
+  label: string,
+  options: { value: T; text: string; hint?: string }[],
+  current: T,
+  onPick: (value: T) => void,
+  variant: "main" | "sub" = "main",
+): HTMLElement {
+  return h(
+    "div",
+    { class: `tabs ${variant}`, role: "tablist", "aria-label": label },
+    options.map((o) =>
+      h(
+        "button",
+        {
+          type: "button",
+          role: "tab",
+          class: o.value === current ? "selected" : "",
+          "aria-selected": String(o.value === current),
+          onclick: () => o.value !== current && onPick(o.value),
+        },
+        h("span", { text: o.text }),
+        o.hint ? h("small", { text: o.hint }) : null,
+      ),
+    ),
+  );
+}
+
 export const lobbyView: View = async (root) => {
   let me = await api<MeInfo>("me");
   checkVersion(me.minClientVersion);
@@ -133,6 +166,7 @@ export const lobbyView: View = async (root) => {
   let buyin = 0;
   let disposed = false;
   const rooms = createRoomPanel({ me: () => me, rerender: () => render() });
+  const job = createJobPanel({ me: () => me, paid: () => refreshMe() });
 
   const startAi = async () => {
     try {
@@ -183,23 +217,35 @@ export const lobbyView: View = async (root) => {
       if (key === "mode" && value === "room") void rooms.refresh();
       render();
     };
-    const modes = segmented<TableMode>(
-      "모드",
-      [{ value: "ai", text: "AI 대전", hint: "혼자 바로 시작" }, { value: "room", text: "방", hint: "만들거나 들어가기" }],
+    const tabs = tabBar<LobbyTab>(
+      "게임 메뉴",
+      [
+        { value: "ai", text: "🤖 AI 대전", hint: "혼자 바로 시작" },
+        { value: "room", text: "👥 방 게임", hint: "함께하기·관전" },
+        { value: "job", text: "🧹 알바", hint: "청소하고 칩 벌기" },
+      ],
       prefs.mode,
       (v) => set("mode", v),
     );
-    if (prefs.mode === "room") {
-      return h("div", { class: "play" }, h("section", { class: "panel" }, modes), rooms.render());
-    }
+    const broke =
+      me.jobAvailable && prefs.mode !== "job"
+        ? h(
+            "div",
+            { class: "callout" },
+            h("span", { text: `칩이 부족합니다. 청소 알바로 ${chips(JOB.reward)}칩을 벌 수 있어요.` }),
+            h("button", { type: "button", class: "primary", text: "알바하러 가기", onclick: () => set("mode", "job") }),
+          )
+        : null;
+    const withTabs = (content: HTMLElement) => h("div", { class: "play" }, broke, tabs, content);
+    if (prefs.mode === "room") return withTabs(rooms.render());
+    if (prefs.mode === "job") return withTabs(job.render());
 
     const field = buyinField(prefs.level, me.balance, buyin, (v) => (buyin = v));
     if (field.value !== null) buyin = field.value;
 
-    return h(
+    return withTabs(h(
       "section",
       { class: "panel stack" },
-      modes,
       segmented(
         "블라인드",
         BLIND_LEVELS.map((_, i) => ({ value: i, text: blindText(i), hint: `바이인 ${chips(buyinRange(i).min)}~` })),
@@ -220,6 +266,25 @@ export const lobbyView: View = async (root) => {
       ),
       field.element,
       h("button", { class: "primary big", text: "게임 시작", disabled: field.value === null, onclick: () => void startAi() }),
+    ));
+  };
+
+  const tutorialCard = (): HTMLElement | null => {
+    if (localStorage.getItem(TUTORIAL_DONE_KEY) === "1") return null;
+    return h(
+      "div",
+      { class: "callout" },
+      h("span", { text: "홀덤이 처음이신가요? 연습 한 판으로 배워 보세요." }),
+      h("button", { type: "button", class: "primary", text: "튜토리얼 시작", onclick: () => go("/tutorial") }),
+      h("button", {
+        type: "button",
+        class: "ghost",
+        text: "닫기",
+        onclick: () => {
+          localStorage.setItem(TUTORIAL_DONE_KEY, "1");
+          render();
+        },
+      }),
     );
   };
 
@@ -237,6 +302,7 @@ export const lobbyView: View = async (root) => {
             "nav",
             {},
             me.isAdmin && h("button", { class: "ghost", text: "개발자", onclick: () => go("/admin") }),
+            h("button", { class: "ghost", text: "튜토리얼", onclick: () => go("/tutorial") }),
             deckToggle(),
             settingsButton("tool", () => ({ isAdmin: me.isAdmin })),
             h("button", {
@@ -261,6 +327,7 @@ export const lobbyView: View = async (root) => {
         ),
         me.restoreAt !== null && restoreText,
         me.maintenance && me.isAdmin && h("p", { class: "muted small", text: "점검 모드입니다. 관리자만 게임을 시작할 수 있습니다." }),
+        tutorialCard(),
         playPanel(),
         h(
           "section",
@@ -300,6 +367,7 @@ export const lobbyView: View = async (root) => {
   return () => {
     disposed = true;
     clearInterval(restoreTimer);
+    job.dispose();
     clearTimeout(recheckTimer);
   };
 };

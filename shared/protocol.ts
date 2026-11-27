@@ -18,6 +18,8 @@ export interface MeInfo {
   dailyAvailable: boolean;
   /** 칩이 바닥난 경우 복구되는 시각 */
   restoreAt: number | null;
+  /** 칩이 바닥나 알바를 할 수 있음 */
+  jobAvailable: boolean;
   /** 시계 차이 보정용 */
   serverNow: number;
   /** 앉아 있는 테이블 */
@@ -127,6 +129,7 @@ export interface RoomSummary {
   started: boolean;
   humans: number;
   bots: number;
+  turnSeconds: number;
 }
 
 // ───────── 테이블 ─────────
@@ -145,7 +148,7 @@ export interface SeatView {
   lastAction: { action: ActionKind; to: number } | null;
   /** 이번 핸드에서 카드를 받았고 아직 폴드하지 않음 */
   hasCards: boolean;
-  /** 내 카드이거나 쇼다운에서 공개된 카드. 그 외에는 항상 null */
+  /** 내 카드이거나 쇼다운에서 공개된 카드(관전자에게는 전부). 그 외에는 항상 null */
   cards: Card[] | null;
 }
 
@@ -162,6 +165,9 @@ export interface RoomView {
   /** 방장이 아직 게임을 시작하지 않음 */
   waiting: boolean;
   hostSeat: number | null;
+  turnSeconds: number;
+  /** 지금 모든 패를 보며 관전하는 인원. 플레이어에게도 알린다 */
+  spectators: number;
   /** 아래 셋은 방장에게만 true가 될 수 있다 */
   canStart: boolean;
   canAddBot: boolean;
@@ -179,13 +185,16 @@ export interface TableView {
   potTotal: number;
   button: number | null;
   seats: SeatView[];
+  /** 관전자에게는 null. 이때는 seats에 모두의 카드가 담긴다 */
   you: {
     seat: number;
     sittingOut: boolean;
     timebankMs: number;
+    /** 이번 판을 시작하며 바이인을 넘어 잔고로 옮겨진 칩 */
+    banked: number;
     /** 내 차례일 때만 */
     legal: LegalActions | null;
-  };
+  } | null;
   actionSeq: number;
   /** baseDeadline이 지나면 타임뱅크를 쓴다 */
   turn: { seat: number; startedAt: number; baseDeadline: number; deadline: number } | null;
@@ -205,9 +214,25 @@ export type CloseReason =
   | "closed"
   | "maintenance"
   | "banned"
-  | "not-seated";
+  | "not-seated"
+  /** 관전 허가가 없거나 자리가 찬 경우 */
+  | "not-watching"
+  /** 관전하던 방에 플레이어로 앉음 */
+  | "joined";
+
+export interface ChatLine {
+  /** 방 안에서 늘어나는 번호 */
+  id: number;
+  name: string;
+  /** 플레이어면 자리 번호, 관전자면 null */
+  seat: number | null;
+  /** 관전자의 말. 관전자에게만 전달한다 */
+  spectator: boolean;
+  text: string;
+}
 
 export type ClientMessage =
+  | { t: "chat"; text: string }
   | { t: "action"; handNo: number; seq: number; action: Action }
   | { t: "leave" }
   | { t: "sitin" }
@@ -217,6 +242,9 @@ export type ClientMessage =
   | { t: "emote"; id: number };
 
 export type ServerMessage =
+  /** 접속했을 때의 지난 대화. 화면의 대화를 이것으로 갈아 끼운다 */
+  | { t: "chatlog"; lines: ChatLine[] }
+  | { t: "chat"; line: ChatLine }
   | { t: "state"; view: TableView; events: HandEvent[]; minClientVersion: number }
   | { t: "error"; message: string }
   | { t: "emote"; seat: number; id: number }

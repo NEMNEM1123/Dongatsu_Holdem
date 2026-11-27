@@ -17,7 +17,7 @@ import {
   type TableMode,
 } from "../shared/protocol.ts";
 import {
-  ADMIN, AUTH, BLIND_LEVELS, BOT, BUYIN_MAX_BB, BUYIN_MIN_BB, CHIPS, CLIENT_VERSION, FEEDBACK, MAX_SEATS, MIN_CLIENT_VERSION, RECORDS, ROOM,
+  ADMIN, AUTH, BLIND_LEVELS, BOT, BUYIN_MAX_BB, BUYIN_MIN_BB, CHIPS, CLIENT_VERSION, FEEDBACK, JOB, MAX_SEATS, MIN_CLIENT_VERSION, RECORDS, ROOM,
   TIMING, buyinRange, isLevel,
 } from "../shared/rules.ts";
 import { hashPassword, randomHex, safeEqual, sha256Hex } from "./crypto.ts";
@@ -122,12 +122,20 @@ export class Lobby extends DurableObject<Env> {
         bots INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS job_shifts (
+        user_id INTEGER PRIMARY KEY,
+        started_at INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS login_failures (
         nick_key TEXT PRIMARY KEY,
         count INTEGER NOT NULL,
         locked_until INTEGER NOT NULL
       );
     `);
+    // 이미 만들어진 rooms 테이블에는 나중에 생긴 열을 덧붙인다
+    if (!this.sql.exec("SELECT * FROM rooms LIMIT 0").columnNames.includes("turn_seconds")) {
+      this.sql.exec(`ALTER TABLE rooms ADD COLUMN turn_seconds INTEGER NOT NULL DEFAULT ${ROOM.turnSecondsDefault}`);
+    }
     this.records = new Records(this.sql);
     this.feedback = new FeedbackStore(this.sql);
   }
@@ -279,6 +287,7 @@ export class Lobby extends DurableObject<Env> {
       maintenance: this.maintenance,
       dailyAvailable: user.daily_day !== dayOf(Date.now()),
       restoreAt: user.broke_since === null ? null : user.broke_since + CHIPS.restoreAfterMs,
+      jobAvailable: !seat && user.balance < CHIPS.brokeBelow,
       serverNow: Date.now(),
       id: user.id,
       nickname: user.nickname,
@@ -327,6 +336,40 @@ export class Lobby extends DurableObject<Env> {
     this.refreshBroke(userId);
     await this.leaderboardChanged();
     return ok({ amount: CHIPS.daily });
+  }
+
+  // ───────── 알바 ─────────
+
+  private jobProblem(userId: number): string | null {
+    const user = this.user(userId);
+    if (!user || this.banOf(userId) !== null) return "정지된 계정입니다";
+    if (this.seatOf(userId)) return "테이블에 앉아 있는 동안에는 일할 수 없습니다";
+    if (user.balance >= CHIPS.brokeBelow) return `알바는 칩이 ${CHIPS.brokeBelow.toLocaleString("ko-KR")} 미만일 때만 할 수 있습니다`;
+    return null;
+  }
+
+  startJob(userId: number): Result<null> {
+    const problem = this.jobProblem(userId);
+    if (problem) return fail(409, problem);
+    this.sql.exec("INSERT OR REPLACE INTO job_shifts (user_id, started_at) VALUES (?, ?)", userId, Date.now());
+    return ok(null);
+  }
+
+  /** 시작 기록이 있고 최소 시간이 지났을 때 한 번만 지급한다. 검사부터 지급까지 await가 없다 */
+  async finishJob(userId: number): Promise<Result<{ amount: number }>> {
+    const shift = this.one<{ started_at: number }>("SELECT started_at FROM job_shifts WHERE user_id = ?", userId);
+    if (!shift) return fail(409, "청소를 먼저 시작하세요");
+    const worked = Date.now() - shift.started_at;
+    if (worked < JOB.minMs) return fail(409, "너무 빨리 끝났습니다. 잠시 후 다시 시도하세요");
+    const problem = worked > JOB.expireMs ? "시간이 너무 지났습니다. 다시 시작하세요" : this.jobProblem(userId);
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec("DELETE FROM job_shifts WHERE user_id = ?", userId);
+      if (!problem) this.moveChips(userId, JOB.reward, "job");
+    });
+    if (problem) return fail(409, problem);
+    this.refreshBroke(userId);
+    await this.leaderboardChanged();
+    return ok({ amount: JOB.reward });
   }
 
   // ───────── 기록·리더보드 ─────────
@@ -509,6 +552,10 @@ export class Lobby extends DurableObject<Env> {
     const seat = this.seatOf(userId);
     // 테이블에 상태가 없으면(비정상) 기록된 칩을 돌려주고 정리한다
     if (seat && !(await this.table(seat.table_id).kick(userId))) await this.cashOut(seat.seat_id, seat.chips);
+    // 어느 방을 관전 중인지는 따로 적지 않으므로 모든 방에 알린다
+    for (const t of this.allTables()) {
+      if (t.mode !== "ai") await this.table(t.table_id).dropWatcher(userId, "banned");
+    }
   }
 
   private async refreshLeaderboard(): Promise<void> {
@@ -546,7 +593,7 @@ export class Lobby extends DurableObject<Env> {
     this.ctx.storage.transactionSync(() => {
       this.records.deleteUser(user.id, user.nickname);
       // 착석 기록을 지우면 나중에 도착하는 칩 반환은 아무 일도 하지 않는다
-      for (const table of ["seats", "sessions", "ledger", "bans", "feedback"]) {
+      for (const table of ["seats", "sessions", "ledger", "bans", "feedback", "job_shifts"]) {
         this.sql.exec(`DELETE FROM ${table} WHERE user_id = ?`, user.id);
       }
       for (const key of [user.nickname.toLowerCase(), `#admin:${user.id}`, `#room:${user.id}`]) {
@@ -600,6 +647,8 @@ export class Lobby extends DurableObject<Env> {
             ["테이블 최대 인원", `${MAX_SEATS}명`],
             ["행동 시간 / 타임뱅크", `${sec(TIMING.actionMs)} / ${sec(TIMING.timebankMaxMs)}`],
             ["핸드마다 타임뱅크 충전", sec(TIMING.timebankRechargeMs)],
+            ["방 차례 시간 선택지", ROOM.turnSecondsOptions.map((s) => `${s}초`).join(", ")],
+            ["방당 최대 관전", `${ROOM.maxSpectators}명`],
             ["연결 끊김 자리 유지", sec(TIMING.disconnectGraceMs)],
             ["자리 비움 퇴장", `${TIMING.sitOutKickMs / 60_000}분`],
             ["방 AI 최대 / 시작 최소 인원", `${ROOM.maxBots}명 / ${ROOM.minPlayers}명`],
@@ -611,6 +660,7 @@ export class Lobby extends DurableObject<Env> {
           rows: [
             ["시작 칩 / 출석 칩", `${num(CHIPS.start)} / ${num(CHIPS.daily)}`],
             ["바닥 복구", `${num(CHIPS.brokeBelow)} 미만이면 ${CHIPS.restoreAfterMs / 60_000}분 뒤 ${num(CHIPS.restoreTo)}`],
+            ["알바", `${num(CHIPS.brokeBelow)} 미만이면 청소 1번에 ${num(JOB.reward)}`],
             ["로그인 유지", `${AUTH.sessionMs / 86_400_000}일`],
             ["로그인 잠금", `${AUTH.loginMaxFailures}회 실패 시 ${AUTH.loginLockMs / 60_000}분`],
             ["핸드 기록 보관", `${RECORDS.keepHandsMs / 86_400_000}일`],
@@ -693,6 +743,22 @@ export class Lobby extends DurableObject<Env> {
     await this.leaderboardChanged();
   }
 
+  /** 앉은 채로 테이블 칩 일부를 잔고로 옮긴다. 같은 판의 요청이 다시 와도 한 번만 지급한다 */
+  async bankExcess(seatId: string, chips: number, handNo: number): Promise<void> {
+    const moved = this.ctx.storage.transactionSync(() => {
+      const seat = this.one<SeatRow>("SELECT * FROM seats WHERE seat_id = ?", seatId);
+      if (!seat) return false;
+      const reason = `excess:${handNo}`;
+      if (this.one("SELECT id FROM ledger WHERE user_id = ? AND table_id = ? AND reason = ?", seat.user_id, seat.table_id, reason)) {
+        return false;
+      }
+      this.sql.exec("UPDATE seats SET chips = chips - ? WHERE seat_id = ?", chips, seatId);
+      this.moveChips(seat.user_id, chips, reason, seat.table_id);
+      return true;
+    });
+    if (moved) await this.leaderboardChanged();
+  }
+
   async reportHand(received: HandReport, requests: number): Promise<void> {
     const gone = received.players.filter((p) => !this.user(p.userId));
     const report: HandReport = gone.length
@@ -745,14 +811,14 @@ export class Lobby extends DurableObject<Env> {
     const human = this.reserve(entry.userId, tableId, mode, level, entry.buyin);
     if (room) {
       this.sql.exec(
-        "INSERT INTO rooms (table_id, title, host, salt, pass_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-        tableId, room.title, human.name, room.salt, room.passHash, Date.now(),
+        "INSERT INTO rooms (table_id, title, host, salt, pass_hash, turn_seconds, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        tableId, room.title, human.name, room.salt, room.passHash, room.turnSeconds ?? ROOM.turnSecondsDefault, Date.now(),
       );
     }
     try {
       const created = await this.table(tableId).create({
         id: tableId, mode, level, difficulty, humans: [human], bots,
-        room: room && { title: room.title, locked: room.locked, hostUserId: room.hostUserId },
+        room: room && { title: room.title, locked: room.locked, hostUserId: room.hostUserId, turnSeconds: room.turnSeconds },
       });
       if (!created) throw new Error("테이블 생성 실패");
     } catch (error) {
@@ -785,8 +851,8 @@ export class Lobby extends DurableObject<Env> {
 
   rooms(): RoomSummary[] {
     return this.sql
-      .exec<{ table_id: string; title: string; host: string; level: number; locked: number; started: number; humans: number; bots: number }>(
-        `SELECT r.table_id, r.title, r.host, t.level, r.pass_hash IS NOT NULL AS locked, r.started, r.bots, COUNT(s.seat_id) AS humans
+      .exec<{ table_id: string; title: string; host: string; level: number; locked: number; started: number; humans: number; bots: number; turn_seconds: number }>(
+        `SELECT r.table_id, r.title, r.host, t.level, r.pass_hash IS NOT NULL AS locked, r.started, r.bots, r.turn_seconds, COUNT(s.seat_id) AS humans
          FROM rooms r JOIN tables t ON t.table_id = r.table_id JOIN seats s ON s.table_id = r.table_id
          GROUP BY r.table_id ORDER BY r.started, r.created_at DESC LIMIT ?`,
         ROOM.listLimit,
@@ -801,15 +867,18 @@ export class Lobby extends DurableObject<Env> {
         started: r.started === 1,
         humans: r.humans,
         bots: r.bots,
+        turnSeconds: r.turn_seconds,
       }));
   }
 
   async createRoom(
     userId: number,
-    options: { title?: unknown; password?: unknown; level?: unknown; buyin?: unknown },
+    options: { title?: unknown; password?: unknown; level?: unknown; buyin?: unknown; turnSeconds?: unknown },
   ): Promise<Result<{ tableId: string }>> {
     const { level, buyin } = options;
     if (!isLevel(level)) return fail(400, "블라인드 단계가 잘못됐습니다");
+    const turnSeconds = options.turnSeconds ?? ROOM.turnSecondsDefault;
+    if (!(ROOM.turnSecondsOptions as readonly unknown[]).includes(turnSeconds)) return fail(400, "차례 제한 시간이 잘못됐습니다");
     const raw = typeof options.title === "string" ? options.title : "";
     const title = raw.replace(/[\p{C}\s]+/gu, " ").trim() || `${this.user(userId)!.nickname}의 방`;
     if (title.length > ROOM.titleMax) return fail(400, `방 제목은 ${ROOM.titleMax}자까지입니다`);
@@ -824,9 +893,50 @@ export class Lobby extends DurableObject<Env> {
     const problem = this.buyinProblem(userId, level, buyin as number);
     if (problem) return fail(409, problem);
     const tableId = await this.openTable("room", level, ROOM.botDifficulty, { userId, buyin: buyin as number }, 0, {
-      title, locked: passHash !== null, hostUserId: userId, salt, passHash,
+      title, locked: passHash !== null, hostUserId: userId, turnSeconds: turnSeconds as number, salt, passHash,
     });
     return ok({ tableId });
+  }
+
+  private findRoom(tableId: unknown) {
+    return typeof tableId === "string"
+      ? this.one<RoomRow & { level: number }>(
+          "SELECT r.table_id, r.title, r.salt, r.pass_hash, t.level FROM rooms r JOIN tables t ON t.table_id = r.table_id WHERE r.table_id = ?",
+          tableId,
+        )
+      : null;
+  }
+
+  private roomGone() {
+    return fail(404, "없어진 방입니다. 목록을 새로고침하세요");
+  }
+
+  /** 들어가도 되면 null. 해시를 계산한 뒤에도 방이 남아 있는지 확인한다 */
+  private async checkRoomPassword(userId: number, room: RoomRow, given: unknown) {
+    if (room.pass_hash === null) return null;
+    const lockKey = `#room:${userId}`;
+    if (!this.countAttempt(lockKey)) return fail(429, "비밀번호 시도가 너무 많습니다. 잠시 후 다시 시도하세요");
+    const password = typeof given === "string" ? given.slice(0, ROOM.passwordMax + 1) : "";
+    if (!safeEqual(await sha256Hex(`${room.salt}:${password}`), room.pass_hash)) return fail(403, "방 비밀번호가 맞지 않습니다");
+    this.sql.exec("DELETE FROM login_failures WHERE nick_key = ?", lockKey);
+    return this.findRoom(room.table_id) ? null : this.roomGone();
+  }
+
+  /** 관전은 모두의 패를 보므로, 어느 테이블이든 앉아 있는 동안에는 허락하지 않는다 */
+  async watchRoom(userId: number, options: { tableId?: unknown; password?: unknown }): Promise<Result<{ tableId: string }>> {
+    const room = this.findRoom(options.tableId);
+    if (!room) return this.roomGone();
+    const seated = () => fail(409, "게임에 앉아 있는 동안에는 관전할 수 없습니다");
+    if (this.seatOf(userId)) return seated();
+    const denied = await this.checkRoomPassword(userId, room, options.password);
+    if (denied) return denied;
+    if (this.seatOf(userId)) return seated();
+    // 요청을 처리하는 사이에 정지·삭제됐을 수 있다
+    if (!this.user(userId) || this.banOf(userId) !== null) return fail(403, "정지된 계정입니다");
+    if (!(await this.table(room.table_id).allowWatcher(userId, this.user(userId)!.nickname))) {
+      return fail(409, "관전 인원이 가득 찼거나 방이 닫히는 중입니다");
+    }
+    return ok({ tableId: room.table_id });
   }
 
   async joinRoom(
@@ -834,27 +944,13 @@ export class Lobby extends DurableObject<Env> {
     options: { tableId?: unknown; password?: unknown; buyin?: unknown },
   ): Promise<Result<{ tableId: string }>> {
     const { tableId, buyin } = options;
-    const gone = () => fail(404, "없어진 방입니다. 목록을 새로고침하세요");
-    const find = () =>
-      typeof tableId === "string"
-        ? this.one<RoomRow & { level: number }>(
-            "SELECT r.table_id, r.title, r.salt, r.pass_hash, t.level FROM rooms r JOIN tables t ON t.table_id = r.table_id WHERE r.table_id = ?",
-            tableId,
-          )
-        : null;
-    const room = find();
-    if (!room) return gone();
+    const room = this.findRoom(tableId);
+    if (!room) return this.roomGone();
     // 이미 이 방에 앉아 있으면 그대로 들여보낸다
     if (this.seatOf(userId)?.table_id === room.table_id) return ok({ tableId: room.table_id });
 
-    if (room.pass_hash !== null) {
-      const lockKey = `#room:${userId}`;
-      if (!this.countAttempt(lockKey)) return fail(429, "비밀번호 시도가 너무 많습니다. 잠시 후 다시 시도하세요");
-      const password = typeof options.password === "string" ? options.password.slice(0, ROOM.passwordMax + 1) : "";
-      if (!safeEqual(await sha256Hex(`${room.salt}:${password}`), room.pass_hash)) return fail(403, "방 비밀번호가 맞지 않습니다");
-      this.sql.exec("DELETE FROM login_failures WHERE nick_key = ?", lockKey);
-      if (!find()) return gone();
-    }
+    const denied = await this.checkRoomPassword(userId, room, options.password);
+    if (denied) return denied;
 
     const problem = this.buyinProblem(userId, room.level, buyin as number);
     if (problem) return fail(409, problem);

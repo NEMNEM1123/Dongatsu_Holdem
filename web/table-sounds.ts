@@ -37,13 +37,13 @@ export function createTableSounds(dealStaggerSeconds: number) {
           at += e.cards.length * dealStaggerSeconds;
         } else if (e.type === "pot" && !potPlayed) {
           potPlayed = true;
-          const mine = events.some((x) => x.type === "pot" && x.winners.some((w) => w.seat === view.you.seat));
+          const mine = events.some((x) => x.type === "pot" && x.winners.some((w) => w.seat === view.you?.seat));
           // 칩이 승자에게 날아가는 애니메이션에 맞춘다
           play(mine ? "win" : "collect", at + 0.5);
         }
       }
 
-      const key = view.you.legal ? `${view.handNo}:${view.actionSeq}` : "";
+      const key = view.you?.legal ? `${view.handNo}:${view.actionSeq}` : "";
       if (key && key !== turnKey) play("turn", at + 0.15);
       turnKey = key;
     },
