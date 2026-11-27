@@ -2,6 +2,7 @@ import { AUTH } from "../shared/rules.ts";
 import type { AuthUser, Result } from "./lobby.ts";
 
 export { Lobby } from "./lobby.ts";
+export { Table } from "./table.ts";
 
 const COOKIE = "session";
 
@@ -77,8 +78,29 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
   if (!user) return errorJson(401, "로그인이 필요합니다");
 
   if (route === "GET /api/me") return json(await lobby.me(user.id));
+  if (route === "POST /api/table/ai") {
+    const result = await lobby.startAi(user.id, await readBody(request));
+    return result.ok ? json(result.value) : errorJson(result.status, result.error);
+  }
 
   return errorJson(404, "없는 API입니다");
+}
+
+/** 세션을 확인한 뒤 Durable Object로 WebSocket을 넘긴다 */
+async function handleSocket(request: Request, env: Env, url: URL): Promise<Response> {
+  if (request.headers.get("upgrade") !== "websocket") return errorJson(426, "websocket만 가능합니다");
+  if (!sameOrigin(request)) return errorJson(403, "잘못된 요청 출처입니다");
+  const token = readCookie(request);
+  const user = token ? await lobbyStub(env).authenticate(token) : null;
+  if (!user) return errorJson(401, "로그인이 필요합니다");
+
+  const forwarded = new Request(request);
+  // 클라이언트가 보낸 값이 있어도 덮어쓴다
+  forwarded.headers.set("x-user-id", String(user.id));
+  if (url.pathname === "/ws/queue") return lobbyStub(env).fetch(forwarded);
+  const table = /^\/ws\/table\/([0-9a-f]{24})$/.exec(url.pathname);
+  if (table) return env.TABLE.get(env.TABLE.idFromName(table[1]!)).fetch(forwarded);
+  return errorJson(404, "없는 주소입니다");
 }
 
 export default {
@@ -92,6 +114,7 @@ export default {
         return errorJson(500, "서버 오류가 발생했습니다");
       }
     }
+    if (url.pathname.startsWith("/ws/")) return handleSocket(request, env, url);
     return env.ASSETS.fetch(request);
   },
 } satisfies ExportedHandler<Env>;

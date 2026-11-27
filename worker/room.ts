@@ -1,0 +1,756 @@
+/**
+ * 테이블 운영 규칙(착석, 타이머, 이탈, 재연결, 다음 핸드).
+ * Cloudflare에 의존하지 않으므로 가짜 시계로 테스트할 수 있다.
+ * 저장·전송·알람은 table.ts가 담당한다.
+ */
+import { botViewFor, decide } from "../shared/bot.ts";
+import { fullDeck, shuffle, type RandomInt } from "../shared/cards.ts";
+import {
+  EngineError,
+  applyAction,
+  computePots,
+  forceFold,
+  legalActions,
+  startHand,
+  type Action,
+  type HandEvent,
+  type HandState,
+  type Step,
+} from "../shared/engine.ts";
+import type { CloseReason, Difficulty, ResultView, SeatView, TableMode, TableView } from "../shared/protocol.ts";
+import { BLIND_LEVELS, BOT, BUYIN_MAX_BB, EMOTES, MATCH, MAX_SEATS, TIMING } from "../shared/rules.ts";
+
+export interface RoomPlayer {
+  seat: number;
+  /** 사람은 "u:번호", 봇은 "b:번호" */
+  id: string;
+  userId: number | null;
+  /** Lobby의 착석 기록 (칩 반환용). 봇은 null */
+  seatId: string | null;
+  name: string;
+  stack: number;
+  bot: Difficulty | null;
+  connected: boolean;
+  disconnectedAt: number | null;
+  sitOutSince: number | null;
+  timeouts: number;
+  timebankMs: number;
+  /** 이번 핸드가 끝나면 내보낸다 */
+  leaving: CloseReason | null;
+  lastEmoteAt: number;
+}
+
+export interface HandReport {
+  key: string;
+  tableId: string;
+  mode: TableMode;
+  level: number;
+  endedAt: number;
+  players: {
+    userId: number;
+    seatId: string;
+    seat: number;
+    /** 핸드가 끝난 뒤 테이블 위 칩 */
+    stack: number;
+    net: number;
+    won: boolean;
+    potWon: number;
+    /** 쇼다운까지 간 경우의 족보 */
+    hand: { score: number; name: string } | null;
+  }[];
+  history: {
+    blinds: { sb: number; bb: number };
+    button: number;
+    seats: { seat: number; name: string; stack: number }[];
+    events: HandEvent[];
+  };
+}
+
+export type Outbox =
+  | { type: "cashout"; seatId: string; chips: number }
+  | { type: "report"; report: HandReport; requests: number }
+  | { type: "closed"; requests: number };
+
+export interface RoomState {
+  id: string;
+  mode: TableMode;
+  level: number;
+  difficulty: Difficulty;
+  players: RoomPlayer[];
+  hand: HandState | null;
+  handNo: number;
+  button: number | null;
+  /** 이번 핸드 참가자 (도중에 나가도 기록할 수 있게) */
+  roster: { seat: number; id: string; userId: number | null; seatId: string | null; name: string }[];
+  history: HandEvent[];
+  lastActions: Record<number, SeatView["lastAction"]>;
+  turn: TableView["turn"];
+  botActAt: number | null;
+  nextHandAt: number | null;
+  /** 칩을 다 잃은 사람을 내보낼 시각 (마지막 결과를 보여준 뒤) */
+  bustAt: number | null;
+  /** 사람이 혼자가 된 시각 */
+  aloneSince: number | null;
+  /** 이번 핸드 뒤에 테이블을 닫는다 */
+  closing: CloseReason | null;
+  closed: boolean;
+  outbox: Outbox[];
+  nextBotNo: number;
+  /** 요청 수 추정용 (수신 메시지·알람) */
+  usage: { messages: number; alarms: number };
+}
+
+export interface Deps {
+  now: () => number;
+  randomInt: RandomInt;
+}
+
+/** 방금 처리한 결과로 table.ts가 전송할 것들 */
+export interface Output {
+  events: HandEvent[];
+  kicked: { userId: number; reason: CloseReason }[];
+  emotes: { seat: number; id: number }[];
+  changed: boolean;
+}
+
+const emptyOutput = (): Output => ({ events: [], kicked: [], emotes: [], changed: false });
+
+export function createRoomState(opts: { id: string; mode: TableMode; level: number; difficulty: Difficulty }): RoomState {
+  return {
+    ...opts,
+    players: [],
+    hand: null,
+    handNo: 0,
+    button: null,
+    roster: [],
+    history: [],
+    lastActions: {},
+    turn: null,
+    botActAt: null,
+    nextHandAt: null,
+    bustAt: null,
+    aloneSince: null,
+    closing: null,
+    closed: false,
+    outbox: [],
+    nextBotNo: 1,
+    usage: { messages: 0, alarms: 0 },
+  };
+}
+
+export class Room {
+  state: RoomState;
+  private deps: Deps;
+  private out: Output = emptyOutput();
+
+  constructor(state: RoomState, deps: Deps) {
+    this.state = state;
+    this.deps = deps;
+  }
+
+  takeOutput(): Output {
+    const out = this.out;
+    this.out = emptyOutput();
+    return out;
+  }
+
+  private get now(): number {
+    return this.deps.now();
+  }
+
+  private get blinds() {
+    return BLIND_LEVELS[this.state.level]!;
+  }
+
+  private get handRunning(): boolean {
+    return this.state.hand !== null && this.state.hand.street !== "complete";
+  }
+
+  private humans(): RoomPlayer[] {
+    return this.state.players.filter((p) => p.bot === null);
+  }
+
+  playerByUser(userId: number): RoomPlayer | undefined {
+    return this.state.players.find((p) => p.userId === userId);
+  }
+
+  /** 진행 중인 핸드에서 이 사람의 상태 */
+  private inHand(player: RoomPlayer) {
+    return this.state.hand?.players.find((h) => h.id === player.id);
+  }
+
+  private freeSeat(): number | null {
+    for (let seat = 0; seat < MAX_SEATS; seat++) {
+      if (!this.state.players.some((p) => p.seat === seat)) return seat;
+    }
+    return null;
+  }
+
+  private newPlayer(
+    fields: Pick<RoomPlayer, "seat" | "id" | "userId" | "seatId" | "name" | "stack" | "bot">,
+  ): RoomPlayer {
+    return {
+      ...fields,
+      connected: fields.bot !== null,
+      disconnectedAt: fields.bot !== null ? null : this.now,
+      sitOutSince: null,
+      timeouts: 0,
+      timebankMs: TIMING.timebankMaxMs,
+      leaving: null,
+      lastEmoteAt: 0,
+    };
+  }
+
+  // ───────── 착석·접속 ─────────
+
+  addHuman(info: { userId: number; seatId: string; name: string; chips: number }): boolean {
+    if (this.state.closed || this.state.closing || this.playerByUser(info.userId)) return false;
+    const seat = this.freeSeat();
+    if (seat === null) return false;
+    this.state.players.push(
+      this.newPlayer({ seat, id: `u:${info.userId}`, userId: info.userId, seatId: info.seatId, name: info.name, stack: info.chips, bot: null }),
+    );
+    this.afterSeatChange();
+    return true;
+  }
+
+  addBots(count: number, difficulty: Difficulty = this.state.difficulty): number {
+    let added = 0;
+    for (; added < count; added++) {
+      const seat = this.freeSeat();
+      if (seat === null || this.state.closed) break;
+      const used = new Set(this.state.players.map((p) => p.name));
+      const free = BOT.names.filter((n) => !used.has(n));
+      const name = free[this.deps.randomInt(free.length)] ?? `돈까스${this.state.nextBotNo}`;
+      this.state.players.push(
+        this.newPlayer({
+          seat,
+          id: `b:${this.state.nextBotNo++}`,
+          userId: null,
+          seatId: null,
+          name,
+          stack: this.blinds.bb * BUYIN_MAX_BB,
+          bot: difficulty,
+        }),
+      );
+    }
+    if (added) this.afterSeatChange();
+    return added;
+  }
+
+  private afterSeatChange(): void {
+    this.out.changed = true;
+    const alone = this.state.mode === "match" && this.state.players.length === 1 && this.humans().length === 1;
+    this.state.aloneSince = alone ? (this.state.aloneSince ?? this.now) : null;
+    this.scheduleNextHand(TIMING.firstHandDelayMs);
+  }
+
+  connect(userId: number): boolean {
+    const player = this.playerByUser(userId);
+    if (!player || player.leaving) return false;
+    player.connected = true;
+    player.disconnectedAt = null;
+    this.out.changed = true;
+    this.scheduleNextHand(TIMING.firstHandDelayMs);
+    return true;
+  }
+
+  disconnect(userId: number): void {
+    const player = this.playerByUser(userId);
+    if (!player || !player.connected) return;
+    player.connected = false;
+    player.disconnectedAt = this.now;
+    this.out.changed = true;
+    if (!this.handRunning) this.scheduleNextHand(TIMING.firstHandDelayMs);
+  }
+
+  // ───────── 사용자 요청 ─────────
+
+  /** 거부하면 이유를 돌려준다 */
+  action(userId: number, handNo: unknown, seq: unknown, action: unknown): string | null {
+    const player = this.playerByUser(userId);
+    const hand = this.state.hand;
+    if (!player || !hand || !this.handRunning) return "지금은 행동할 수 없습니다";
+    // 번호가 다르면 이미 처리했거나 지난 상황에 대한 요청이다
+    if (handNo !== hand.handNo || seq !== hand.actionSeq) return "이미 지난 요청입니다";
+    if (hand.toAct !== player.seat || this.inHand(player) === undefined) return "차례가 아닙니다";
+    if (typeof action !== "object" || action === null) return "알 수 없는 행동";
+    let step: Step;
+    try {
+      step = applyAction(hand, player.seat, action as Action);
+    } catch (error) {
+      if (error instanceof EngineError) return error.message;
+      throw error;
+    }
+    this.spendTimebank(player);
+    player.timeouts = 0;
+    this.state.turn = null;
+    this.apply(step);
+    return null;
+  }
+
+  sitIn(userId: number): void {
+    const player = this.playerByUser(userId);
+    if (!player || player.sitOutSince === null) return;
+    player.sitOutSince = null;
+    player.timeouts = 0;
+    this.out.changed = true;
+    this.scheduleNextHand(TIMING.firstHandDelayMs);
+  }
+
+  canFillBots(): boolean {
+    return (
+      MATCH.aiFillEnabled &&
+      this.state.aloneSince !== null &&
+      this.now >= this.state.aloneSince + MATCH.aiFillAfterMs
+    );
+  }
+
+  fillBots(userId: number): string | null {
+    if (!this.playerByUser(userId) || !this.canFillBots()) return "지금은 AI를 부를 수 없습니다";
+    this.addBots(MATCH.aiFillBots, MATCH.aiFillDifficulty);
+    return null;
+  }
+
+  emote(userId: number, id: unknown): void {
+    const player = this.playerByUser(userId);
+    if (!player || !Number.isInteger(id) || EMOTES[id as number] === undefined) return;
+    if (this.now - player.lastEmoteAt < TIMING.emoteCooldownMs) return;
+    player.lastEmoteAt = this.now;
+    this.out.emotes.push({ seat: player.seat, id: id as number });
+  }
+
+  leave(userId: number, reason: CloseReason = "left"): void {
+    const player = this.playerByUser(userId);
+    if (!player || player.leaving) return;
+    const hp = this.inHand(player);
+
+    if (this.handRunning && hp) {
+      const others = this.state.hand!.players.filter((p) => p !== hp).map((p) => p.committed);
+      const uncalled = Math.max(0, hp.committed - Math.max(0, ...others));
+      // AI 대전은 테이블이 바로 끝나고, 이미 폴드한 사람은 칩이 확정돼 있다
+      if (this.state.mode === "ai" || (hp.folded && uncalled === 0)) {
+        // 콜 받지 못한 초과분까지는 돌려준다
+        player.stack = hp.stack + uncalled;
+        this.recordAbandoned(player);
+        this.remove(player, reason);
+        return;
+      }
+      player.leaving = reason;
+      this.out.kicked.push({ userId, reason });
+      this.out.changed = true;
+      const wasTurn = this.state.hand!.toAct === player.seat;
+      if (wasTurn) this.state.turn = null;
+      // 정산이 끝나야 최종 칩이 정해지므로 반환은 핸드 종료 때 한다
+      this.apply(forceFold(this.state.hand!, player.seat));
+      return;
+    }
+    this.remove(player, reason);
+  }
+
+  /** 점검·관리자 종료. immediate면 진행 중인 핸드를 없던 일로 하고 낸 칩을 돌려준다. */
+  close(reason: CloseReason, immediate: boolean): void {
+    if (this.state.closed) return;
+    this.state.closing = reason;
+    this.out.changed = true;
+    if (this.handRunning && !immediate) return;
+    if (this.handRunning) {
+      // room의 stack은 핸드 시작 시점 값 그대로이므로 그대로 반환하면 된다
+      this.state.hand = null;
+      this.state.turn = null;
+      this.state.botActAt = null;
+    }
+    this.finish(reason);
+  }
+
+  // ───────── 시간 ─────────
+
+  /** 다음에 tick이 필요한 시각 */
+  nextWakeAt(): number | null {
+    if (this.state.closed) return null;
+    const times: number[] = [];
+    const { turn, botActAt, nextHandAt } = this.state;
+    if (botActAt !== null) times.push(botActAt);
+    else if (turn) times.push(turn.deadline);
+    if (nextHandAt !== null) times.push(nextHandAt);
+    if (this.state.bustAt !== null) times.push(this.state.bustAt);
+    for (const p of this.humans()) {
+      if (p.leaving) continue;
+      if (p.disconnectedAt !== null) times.push(p.disconnectedAt + this.graceFor());
+      if (p.sitOutSince !== null) times.push(p.sitOutSince + TIMING.sitOutKickMs);
+    }
+    return times.length ? Math.min(...times) : null;
+  }
+
+  private graceFor(): number {
+    return this.state.handNo === 0 ? TIMING.firstConnectGraceMs : TIMING.disconnectGraceMs;
+  }
+
+  /** 때가 된 일을 모두 처리한다 */
+  tick(): void {
+    const now = this.now;
+    for (const p of this.humans()) {
+      if (this.state.closed) return;
+      if (p.leaving) continue;
+      if (p.disconnectedAt !== null && now >= p.disconnectedAt + this.graceFor()) {
+        this.leave(p.userId!, "disconnected");
+      } else if (p.sitOutSince !== null && now >= p.sitOutSince + TIMING.sitOutKickMs) {
+        this.leave(p.userId!, "sitout");
+      }
+    }
+    if (this.state.bustAt !== null && now >= this.state.bustAt) {
+      this.state.bustAt = null;
+      for (const p of this.humans()) if (p.stack === 0 && !this.state.closed) this.remove(p, "busted");
+    }
+    if (this.state.closed) return;
+    if (this.state.botActAt !== null) {
+      if (now >= this.state.botActAt) this.botAct();
+    } else if (this.state.turn && now >= this.state.turn.deadline) {
+      this.timeout();
+    }
+    if (this.state.nextHandAt !== null && now >= this.state.nextHandAt) this.deal();
+  }
+
+  private spendTimebank(player: RoomPlayer): void {
+    const turn = this.state.turn;
+    if (!turn) return;
+    const over = this.now - turn.baseDeadline;
+    if (over > 0) player.timebankMs = Math.max(0, player.timebankMs - over);
+  }
+
+  private timeout(): void {
+    const hand = this.state.hand!;
+    const player = this.state.players.find((p) => p.seat === hand.toAct)!;
+    const legal = legalActions(hand)!;
+    if (player.sitOutSince === null) {
+      this.spendTimebank(player);
+      player.timeouts++;
+      if (player.timeouts >= TIMING.timeoutsToSitOut) player.sitOutSince = this.now;
+    }
+    this.state.turn = null;
+    this.apply(applyAction(hand, player.seat, legal.canCheck ? { type: "check" } : { type: "fold" }));
+  }
+
+  private botAct(): void {
+    const hand = this.state.hand!;
+    const player = this.state.players.find((p) => p.seat === hand.toAct)!;
+    this.state.botActAt = null;
+    this.state.turn = null;
+    const view = botViewFor(hand, player.seat);
+    let step: Step;
+    try {
+      step = applyAction(hand, player.seat, decide(view, player.bot!, this.deps.randomInt));
+    } catch (error) {
+      if (!(error instanceof EngineError)) throw error;
+      // 봇 판단에 오류가 있어도 테이블이 멈추지 않게 한다
+      console.error("bot action rejected", error.message);
+      step = applyAction(hand, player.seat, view.legal.canCheck ? { type: "check" } : { type: "fold" });
+    }
+    this.apply(step);
+  }
+
+  // ───────── 핸드 진행 ─────────
+
+  private eligible(): RoomPlayer[] {
+    return this.state.players
+      .filter((p) => p.stack > 0 && p.sitOutSince === null && !p.leaving)
+      .sort((a, b) => a.seat - b.seat);
+  }
+
+  private canStart(): boolean {
+    if (this.state.closed || this.state.closing) return false;
+    const players = this.eligible();
+    // 접속한 사람이 없으면 봇끼리 진행하지 않는다
+    return players.length >= MATCH.minPlayers && players.some((p) => p.bot === null && p.connected);
+  }
+
+  private scheduleNextHand(delayMs: number): void {
+    if (this.handRunning) return;
+    if (!this.canStart()) this.state.nextHandAt = null;
+    else this.state.nextHandAt ??= this.now + delayMs;
+  }
+
+  private deal(): void {
+    this.state.nextHandAt = null;
+    if (this.handRunning || !this.canStart()) return;
+    const players = this.eligible();
+    const previous = this.state.button;
+    const button =
+      previous === null
+        ? players[this.deps.randomInt(players.length)]!.seat
+        : (players.find((p) => p.seat > previous) ?? players[0]!).seat;
+
+    for (const p of players) {
+      if (this.state.handNo > 0) p.timebankMs = Math.min(TIMING.timebankMaxMs, p.timebankMs + TIMING.timebankRechargeMs);
+    }
+    this.state.handNo++;
+    this.state.button = button;
+    this.state.roster = players.map((p) => ({ seat: p.seat, id: p.id, userId: p.userId, seatId: p.seatId, name: p.name }));
+    this.state.history = [];
+    this.state.lastActions = {};
+    this.state.turn = null;
+    this.apply(
+      startHand({
+        handNo: this.state.handNo,
+        players: players.map((p) => ({ seat: p.seat, id: p.id, stack: p.stack })),
+        button,
+        sb: this.blinds.sb,
+        bb: this.blinds.bb,
+        deck: shuffle(fullDeck(), this.deps.randomInt),
+      }),
+    );
+  }
+
+  private apply(step: Step): void {
+    this.state.hand = step.state;
+    this.out.changed = true;
+    for (const event of step.events) {
+      this.out.events.push(event);
+      this.state.history.push(event);
+      if (event.type === "action") this.state.lastActions[event.seat] = { action: event.action, to: event.to };
+      if (event.type === "street") this.state.lastActions = {};
+    }
+    if (step.state.street === "complete") this.endHand();
+    else this.startTurn();
+  }
+
+  private startTurn(): void {
+    const seat = this.state.hand!.toAct!;
+    // 다른 사람이 이탈해도 같은 사람 차례면 시간은 이어진다
+    if (this.state.turn?.seat === seat) return;
+    const player = this.state.players.find((p) => p.seat === seat)!;
+    const now = this.now;
+    if (player.bot !== null) {
+      const span = TIMING.botDelayMaxMs - TIMING.botDelayMinMs;
+      this.state.botActAt = now + TIMING.botDelayMinMs + this.deps.randomInt(span + 1);
+      this.state.turn = { seat, startedAt: now, baseDeadline: this.state.botActAt, deadline: this.state.botActAt };
+      return;
+    }
+    this.state.botActAt = null;
+    const base = now + (player.sitOutSince === null ? TIMING.actionMs : 1_000);
+    const bank = player.sitOutSince === null ? player.timebankMs : 0;
+    this.state.turn = { seat, startedAt: now, baseDeadline: base, deadline: base + bank };
+  }
+
+  private report(roster: RoomState["roster"] = this.state.roster): HandReport {
+    const hand = this.state.hand!;
+    const result = hand.result;
+    const players: HandReport["players"] = [];
+    for (const entry of roster) {
+      if (entry.userId === null) continue;
+      const hp = hand.players.find((p) => p.id === entry.id)!;
+      const potWon = result!.pots.reduce(
+        (sum, pot) => sum + pot.winners.filter((w) => w.seat === hp.seat).reduce((a, w) => a + w.amount, 0),
+        0,
+      );
+      const shown = result!.reveals.find((r) => r.seat === hp.seat);
+      players.push({
+        userId: entry.userId,
+        seatId: entry.seatId!,
+        seat: entry.seat,
+        stack: hp.stack,
+        net: hp.stack - hp.startStack,
+        won: potWon > 0,
+        potWon,
+        hand: shown ? { score: shown.score, name: shown.name } : null,
+      });
+    }
+    return {
+      key: `${this.state.id}:${hand.handNo}`,
+      tableId: this.state.id,
+      mode: this.state.mode,
+      level: this.state.level,
+      endedAt: this.now,
+      players,
+      history: {
+        blinds: { sb: hand.sb, bb: hand.bb },
+        button: hand.button,
+        seats: hand.players.map((p) => ({
+          seat: p.seat,
+          name: this.state.roster.find((r) => r.id === p.id)!.name,
+          stack: p.startStack,
+        })),
+        events: this.state.history.slice(),
+      },
+    };
+  }
+
+  private pushReport(report: HandReport): void {
+    this.state.outbox.push({ type: "report", report, requests: this.takeRequestEstimate() });
+  }
+
+  /** WebSocket 수신 메시지는 20개가 요청 1개로, 알람은 1개씩 계산된다 */
+  private takeRequestEstimate(): number {
+    const { messages, alarms } = this.state.usage;
+    this.state.usage = { messages: 0, alarms: 0 };
+    return alarms + Math.ceil(messages / 20);
+  }
+
+  /** 핸드가 끝나기 전에 칩을 정산하고 나가는 경우: 잃은 칩을 지금 기록한다 */
+  private recordAbandoned(player: RoomPlayer): void {
+    const hp = this.inHand(player)!;
+    const base = this.report([]);
+    this.pushReport({
+      ...base,
+      key: `${base.key}:${player.userId}`,
+      players: [
+        {
+          userId: player.userId!,
+          seatId: player.seatId!,
+          seat: player.seat,
+          stack: player.stack,
+          net: player.stack - hp.startStack,
+          won: false,
+          potWon: 0,
+          hand: null,
+        },
+      ],
+    });
+    // 핸드 종료 때 다시 기록되지 않게 명단에서 뺀다 (이름은 history에 이미 담겼다)
+    const entry = this.state.roster.find((r) => r.id === player.id)!;
+    entry.userId = null;
+  }
+
+  private endHand(): void {
+    const hand = this.state.hand!;
+    this.state.turn = null;
+    this.state.botActAt = null;
+    for (const player of this.state.players) {
+      const hp = this.inHand(player);
+      if (hp) player.stack = hp.stack;
+    }
+    this.pushReport(this.report());
+
+    for (const player of this.state.players.slice()) {
+      if (this.state.closed) return;
+      if (player.leaving) this.remove(player, player.leaving);
+      else if (player.stack === 0 && player.bot !== null) {
+        this.remove(player, "busted");
+        // AI 대전은 상대 수를 유지한다
+        if (this.state.mode === "ai") this.addBots(1, player.bot);
+      }
+    }
+    if (this.state.closed) return;
+    if (this.state.closing) return this.finish(this.state.closing);
+
+    // AI로 채운 매칭 테이블이 가득 차면 봇을 하나 빼서 사람 자리를 남긴다
+    if (this.state.mode === "match" && this.state.players.length === MAX_SEATS && this.humans().length >= 2) {
+      const bot = this.state.players.find((p) => p.bot !== null);
+      if (bot) this.remove(bot, "left");
+    }
+
+    const showdown = hand.result!.reveals.length > 0;
+    const delay = showdown ? TIMING.showdownDelayMs : TIMING.nextHandDelayMs;
+    if (this.humans().some((p) => p.stack === 0)) this.state.bustAt = this.now + delay;
+    this.state.nextHandAt = null;
+    this.scheduleNextHand(delay);
+  }
+
+  private remove(player: RoomPlayer, reason: CloseReason): void {
+    const index = this.state.players.indexOf(player);
+    if (index < 0) return;
+    this.state.players.splice(index, 1);
+    this.out.changed = true;
+    if (player.userId !== null) {
+      this.state.outbox.push({ type: "cashout", seatId: player.seatId!, chips: player.stack });
+      if (!player.leaving) this.out.kicked.push({ userId: player.userId, reason });
+      if (this.state.mode === "ai" || this.humans().length === 0) {
+        // 남은 사람이 없으면 테이블 정리. 진행 중인 핸드는 봇만 남은 것이므로 버린다.
+        this.finish(reason);
+        return;
+      }
+    }
+    this.afterSeatChange();
+  }
+
+  private finish(reason: CloseReason): void {
+    if (this.state.closed) return;
+    this.state.closed = true;
+    this.state.hand = null;
+    this.state.turn = null;
+    this.state.botActAt = null;
+    this.state.nextHandAt = null;
+    this.state.bustAt = null;
+    for (const p of this.humans()) {
+      this.state.outbox.push({ type: "cashout", seatId: p.seatId!, chips: p.stack });
+      if (!p.leaving) this.out.kicked.push({ userId: p.userId!, reason });
+    }
+    this.state.players = [];
+    this.state.outbox.push({ type: "closed", requests: this.takeRequestEstimate() });
+    this.out.changed = true;
+  }
+
+  // ───────── 화면용 데이터 ─────────
+
+  /** userId에게 보여도 되는 정보만 담는다 */
+  viewFor(userId: number): TableView | null {
+    const me = this.playerByUser(userId);
+    if (!me) return null;
+    const { state } = this;
+    const hand = state.hand;
+    const result = hand?.result ?? null;
+
+    const seats: SeatView[] = state.players
+      .slice()
+      .sort((a, b) => a.seat - b.seat)
+      .map((p) => {
+        const hp = this.inHand(p);
+        const shown = result?.reveals.find((r) => r.seat === hp?.seat);
+        const cards = hp ? (p === me ? hp.hole : shown ? shown.cards : null) : null;
+        let status: SeatView["status"] = "waiting";
+        if (hp) status = hp.folded ? "folded" : hp.allIn && this.handRunning ? "allin" : "playing";
+        if (p.sitOutSince !== null && !(hp && this.handRunning && !hp.folded)) status = "sitout";
+        return {
+          seat: p.seat,
+          name: p.name,
+          isBot: p.bot !== null,
+          stack: hp && this.handRunning ? hp.stack : p.stack,
+          bet: hp && this.handRunning ? hp.bet : 0,
+          status,
+          connected: p.connected,
+          lastAction: hp ? (state.lastActions[p.seat] ?? null) : null,
+          hasCards: !!hp && !hp.folded,
+          cards: cards ? cards.slice() : null,
+        };
+      });
+
+    const myTurn = this.handRunning && hand!.toAct === me.seat && !!this.inHand(me);
+    let resultView: ResultView | null = null;
+    if (result) {
+      const totals = new Map<number, number>();
+      for (const pot of result.pots) {
+        for (const w of pot.winners) totals.set(w.seat, (totals.get(w.seat) ?? 0) + w.amount);
+      }
+      resultView = {
+        winners: [...totals].map(([seat, amount]) => ({ seat, amount })),
+        hands: result.reveals.map((r) => ({ seat: r.seat, name: r.name, best: r.best })),
+        pots: result.pots.map((p) => ({ amount: p.amount, winners: p.winners })),
+      };
+    }
+
+    return {
+      tableId: state.id,
+      mode: state.mode,
+      level: state.level,
+      handNo: state.handNo,
+      street: hand ? hand.street : "waiting",
+      board: hand ? hand.board.slice() : [],
+      pots: hand && this.handRunning ? computePots(hand.players) : [],
+      potTotal: hand && this.handRunning ? hand.players.reduce((sum, p) => sum + p.committed, 0) : 0,
+      button: hand ? hand.button : null,
+      seats,
+      you: {
+        seat: me.seat,
+        sittingOut: me.sitOutSince !== null,
+        timebankMs: me.timebankMs,
+        legal: myTurn ? legalActions(hand!) : null,
+      },
+      actionSeq: hand?.actionSeq ?? 0,
+      turn: state.turn,
+      result: resultView,
+      nextHandAt: state.nextHandAt,
+      fillBotsAt: MATCH.aiFillEnabled && state.aloneSince !== null ? state.aloneSince + MATCH.aiFillAfterMs : null,
+      serverNow: this.now,
+    };
+  }
+}
