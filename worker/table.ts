@@ -213,7 +213,9 @@ export class Table extends DurableObject<Env> {
 
   private async schedule(): Promise<void> {
     if (!this.room) return;
-    const times = [this.room.nextWakeAt(), this.retryAt].filter((t): t is number => t !== null);
+    // 닫힌 테이블은 게임 타이머가 없다. 칩 반환을 알리기 전에 재시작돼도 다시 깨어나도록 알람을 남긴다.
+    const backstop = this.room.state.closed && this.room.state.outbox.length ? Date.now() + OUTBOX_RETRY_MS : null;
+    const times = [this.room.nextWakeAt(), this.retryAt, backstop].filter((t): t is number => t !== null);
     const current = await this.ctx.storage.getAlarm();
     if (!times.length) {
       if (current !== null) await this.ctx.storage.deleteAlarm();

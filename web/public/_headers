@@ -1,0 +1,9 @@
+# Vite가 파일 이름에 내용 해시를 넣으므로 assets는 오래 캐시해도 된다. HTML은 매번 확인한다.
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable
+
+/*
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: DENY
+  Referrer-Policy: same-origin
+  Content-Security-Policy: default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'
