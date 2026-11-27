@@ -1,0 +1,96 @@
+/** 게임 수치는 전부 이 파일에 모은다. */
+
+/** 클라이언트 빌드에 박히는 버전. 서버의 MIN_CLIENT_VERSION보다 낮으면 새로고침을 유도한다. */
+export const CLIENT_VERSION = 1;
+export const MIN_CLIENT_VERSION = 1;
+
+export const MAX_SEATS = 6;
+
+export const BLIND_LEVELS = [
+  { sb: 10, bb: 20 },
+  { sb: 50, bb: 100 },
+  { sb: 200, bb: 400 },
+] as const;
+
+export const BUYIN_MIN_BB = 40;
+export const BUYIN_MAX_BB = 100;
+
+export function buyinRange(level: number): { min: number; max: number } {
+  const bb = BLIND_LEVELS[level]!.bb;
+  return { min: bb * BUYIN_MIN_BB, max: bb * BUYIN_MAX_BB };
+}
+
+export const isLevel = (v: unknown): v is number =>
+  Number.isInteger(v) && (v as number) >= 0 && (v as number) < BLIND_LEVELS.length;
+
+export const TIMING = {
+  actionMs: 20_000,
+  timebankMaxMs: 30_000,
+  /** 핸드를 받을 때마다 타임뱅크 충전량 */
+  timebankRechargeMs: 3_000,
+  /** 시간 초과가 이만큼 연속되면 자리 비움 */
+  timeoutsToSitOut: 2,
+  /** 자리 비움 상태로 이 시간이 지나면 테이블에서 내보낸다 */
+  sitOutKickMs: 3 * 60_000,
+  /** 연결이 끊긴 뒤 자리를 유지하는 시간 */
+  disconnectGraceMs: 30_000,
+  /** 테이블을 만든 뒤 아무도 접속하지 않으면 정리 */
+  firstConnectGraceMs: 30_000,
+  botDelayMinMs: 800,
+  botDelayMaxMs: 2_500,
+  firstHandDelayMs: 2_000,
+  /** 다음 핸드까지: 폴드로 끝난 경우 / 쇼다운 */
+  nextHandDelayMs: 3_000,
+  showdownDelayMs: 7_000,
+  emoteCooldownMs: 2_000,
+} as const;
+
+export const MATCH = {
+  minPlayers: 2,
+  /** 이 시간 이상 기다리면 "AI로 빈자리 채우기" 제공 */
+  aiFillAfterMs: 30_000,
+  aiFillEnabled: true,
+  /** AI로 채울 때 앉히는 봇 수 */
+  aiFillBots: 3,
+  aiFillDifficulty: "normal",
+} as const;
+
+export const CHIPS = {
+  start: 10_000,
+  daily: 1_000,
+  /** 총 칩이 이 값보다 적으면 "바닥"으로 본다 (가장 낮은 바이인) */
+  brokeBelow: BLIND_LEVELS[0].bb * BUYIN_MIN_BB,
+  restoreTo: 2_000,
+  restoreAfterMs: 10 * 60_000,
+} as const;
+
+export const AUTH = {
+  nicknamePattern: /^[A-Za-z0-9가-힣_]{2,12}$/,
+  passwordMin: 6,
+  passwordMax: 72,
+  /** Cloudflare Workers의 PBKDF2 반복 횟수 상한 */
+  pbkdf2Iterations: 100_000,
+  sessionMs: 30 * 24 * 60 * 60_000,
+  loginMaxFailures: 8,
+  loginLockMs: 5 * 60_000,
+} as const;
+
+export const BOT = {
+  maxInAiMode: 5,
+  simulationsNormal: 300,
+  simulationsHard: 400,
+  names: ["등심", "안심", "치즈", "생선까스", "왕돈까스", "카레", "돈가츠동", "히레", "로스", "미소", "양배추", "단무지"],
+} as const;
+
+export const EMOTES = ["👍", "😂", "😮", "😭", "🔥", "🐷"] as const;
+
+export const RECORDS = {
+  /** 개인별로 보여주는 최근 핸드 수 */
+  recentHands: 30,
+  /** 핸드 기록 보관 기간 */
+  keepHandsMs: 7 * 24 * 60 * 60_000,
+  leaderboardSize: 20,
+  leaderboardIntervalMs: 60_000,
+  /** 날짜 경계는 한국 시간 */
+  utcOffsetMs: 9 * 60 * 60_000,
+} as const;
