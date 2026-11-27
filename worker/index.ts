@@ -1,5 +1,97 @@
+import { AUTH } from "../shared/rules.ts";
+import type { AuthUser, Result } from "./lobby.ts";
+
+export { Lobby } from "./lobby.ts";
+
+const COOKIE = "session";
+
+const json = (data: unknown, status = 200, headers: Record<string, string> = {}) =>
+  new Response(JSON.stringify(data), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...headers },
+  });
+
+const errorJson = (status: number, error: string) => json({ error }, status);
+
+function readCookie(request: Request): string | null {
+  const match = /(?:^|;\s*)session=([0-9a-f]{64})(?:;|$)/.exec(request.headers.get("cookie") ?? "");
+  return match ? match[1]! : null;
+}
+
+function sessionCookie(request: Request, token: string, maxAgeSeconds: number): string {
+  const secure = new URL(request.url).protocol === "https:" ? "; Secure" : "";
+  return `${COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${maxAgeSeconds}${secure}`;
+}
+
+/** 다른 사이트에서 보낸 요청(CSRF, WebSocket 가로채기)을 막는다 */
+function sameOrigin(request: Request): boolean {
+  const origin = request.headers.get("origin");
+  if (!origin) return false;
+  try {
+    return new URL(origin).host === new URL(request.url).host;
+  } catch {
+    return false;
+  }
+}
+
+async function readBody(request: Request): Promise<Record<string, unknown>> {
+  const text = await request.text();
+  if (text.length > 4_096) return {};
+  try {
+    const body: unknown = JSON.parse(text || "{}");
+    return typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+const lobbyStub = (env: Env) => env.LOBBY.get(env.LOBBY.idFromName("lobby"));
+
+function respond<T>(result: Result<T>, headers?: (value: T) => Record<string, string>): Response {
+  if (!result.ok) return errorJson(result.status, result.error);
+  return json({ ok: true }, 200, headers?.(result.value));
+}
+
+async function handleApi(request: Request, env: Env, url: URL): Promise<Response> {
+  const lobby = lobbyStub(env);
+  const route = `${request.method} ${url.pathname}`;
+  if (request.method !== "GET" && !sameOrigin(request)) return errorJson(403, "잘못된 요청 출처입니다");
+
+  const token = readCookie(request);
+  const withSession = (result: { token: string }) => ({
+    "set-cookie": sessionCookie(request, result.token, AUTH.sessionMs / 1000),
+  });
+
+  if (route === "POST /api/register" || route === "POST /api/login") {
+    const { nickname, password } = await readBody(request);
+    const result =
+      route === "POST /api/register" ? await lobby.register(nickname, password) : await lobby.login(nickname, password);
+    return respond(result, withSession);
+  }
+  if (route === "POST /api/logout") {
+    if (token) await lobby.logout(token);
+    return json({ ok: true }, 200, { "set-cookie": sessionCookie(request, "", 0) });
+  }
+
+  const user: AuthUser | null = token ? await lobby.authenticate(token) : null;
+  if (!user) return errorJson(401, "로그인이 필요합니다");
+
+  if (route === "GET /api/me") return json(await lobby.me(user.id));
+
+  return errorJson(404, "없는 API입니다");
+}
+
 export default {
-  async fetch(request: Request, env: { ASSETS: { fetch(r: Request): Promise<Response> } }) {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname.startsWith("/api/")) {
+      try {
+        return await handleApi(request, env, url);
+      } catch (error) {
+        console.error(error);
+        return errorJson(500, "서버 오류가 발생했습니다");
+      }
+    }
     return env.ASSETS.fetch(request);
   },
-};
+} satisfies ExportedHandler<Env>;
