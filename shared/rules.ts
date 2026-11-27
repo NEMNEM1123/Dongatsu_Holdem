@@ -87,6 +87,16 @@ export const BOT = {
 
 export const EMOTES = ["👍", "😂", "😮", "😭", "🔥", "🐷"] as const;
 
+export const FEEDBACK = {
+  bodyMin: 5,
+  bodyMax: 500,
+  replyMax: 300,
+  /** 한 사람이 하루(한국 시간)에 보낼 수 있는 수 */
+  perDay: 5,
+  mineLimit: 20,
+  adminLimit: 100,
+} as const;
+
 export const ADMIN = {
   /** 유저 검색 결과 수 */
   userListLimit: 50,

@@ -14,6 +14,10 @@ export function weekStartOf(time: number): string {
   return dayOf(time - ((weekday + 6) % 7) * DAY_MS);
 }
 
+/** 한국 시간으로 오늘 0시 */
+export const dayStart = (time: number): number =>
+  Math.floor((time + RECORDS.utcOffsetMs) / DAY_MS) * DAY_MS - RECORDS.utcOffsetMs;
+
 export const nextMidnight = (time: number): number =>
   Math.floor((time + RECORDS.utcOffsetMs) / DAY_MS + 1) * DAY_MS - RECORDS.utcOffsetMs;
 

@@ -268,6 +268,7 @@ export const lobbyView: View = async (root) => {
           h("div", { class: "topbar" }, h("h2", { text: "보유 칩 순위" }), h("button", { class: "ghost", text: "기록·리더보드 →", onclick: () => go("/records") })),
           board ? rankList(board.chips.slice(0, 5)) : h("p", { class: "muted", text: "불러오는 중…" }),
         ),
+        h("button", { type: "button", text: "💬 건의 사항 보내기", onclick: () => go("/feedback") }),
       ),
     );
   };

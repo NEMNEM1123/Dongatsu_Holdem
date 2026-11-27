@@ -2,10 +2,11 @@ import type { AdminOverview, MeInfo, SystemInfo } from "../../shared/protocol.ts
 import { api } from "../api.ts";
 import { go, type View } from "../app.ts";
 import { chips, h, toast } from "../dom.ts";
+import { createFeedbackPanel } from "./admin-feedback.ts";
 import { createUserPanel } from "./admin-users.ts";
 import { blindText, segmented } from "./lobby.ts";
 
-type Tab = "ops" | "users" | "system";
+type Tab = "ops" | "users" | "feedback" | "system";
 
 export const adminView: View = async (root) => {
   let me = await api<MeInfo>("me");
@@ -14,6 +15,9 @@ export const adminView: View = async (root) => {
   // 유저 목록은 관리자만 불러올 수 있으므로 탭을 열 때 받는다
   const userPanel = createUserPanel(me.id, () => {
     if (!left && tab === "users") void render();
+  });
+  const feedbackPanel = createFeedbackPanel(() => {
+    if (!left && tab === "feedback") void render();
   });
 
   const run = async (work: () => Promise<unknown>, done?: string) => {
@@ -69,16 +73,22 @@ export const adminView: View = async (root) => {
     }
     const tabs = segmented<Tab>(
       "메뉴",
-      [{ value: "ops", text: "운영" }, { value: "users", text: "유저" }, { value: "system", text: "시스템" }],
+      [{ value: "ops", text: "운영" }, { value: "users", text: "유저" }, { value: "feedback", text: "건의" }, { value: "system", text: "시스템" }],
       tab,
       (v) => {
         tab = v;
         if (v === "users") void userPanel.load();
+        if (v === "feedback") void feedbackPanel.load();
         void run(async () => {});
       },
     );
     const asked = tab;
-    const panels = asked === "ops" ? await opsPanels() : asked === "system" ? await systemPanels() : [userPanel.render()];
+    const panels =
+      asked === "ops"
+        ? await opsPanels()
+        : asked === "system"
+          ? await systemPanels()
+          : [asked === "users" ? userPanel.render() : feedbackPanel.render()];
     // 불러오는 사이에 다른 탭이나 화면으로 갔으면 버린다
     if (left || asked !== tab) return;
     root.replaceChildren(h("main", { class: "page" }, header(), tabs, ...panels));
@@ -118,6 +128,7 @@ export const adminView: View = async (root) => {
         "section",
         { class: "panel stats" },
         h("div", { class: "stat" }, h("span", { class: "label", text: "가입자" }), h("strong", { class: "num", text: chips(data.users) })),
+        h("div", { class: "stat" }, h("span", { class: "label", text: "미처리 건의" }), h("strong", { class: "num", text: chips(data.openFeedback) })),
         h("div", { class: "stat" }, h("span", { class: "label", text: "오늘 Worker 요청(추정)" }), h("strong", { class: "num", text: chips(data.usage.worker) })),
         h("div", { class: "stat" }, h("span", { class: "label", text: "오늘 DO 요청(추정)" }), h("strong", { class: "num", text: chips(data.usage.durable) })),
       ),

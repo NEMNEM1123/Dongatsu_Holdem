@@ -1,6 +1,10 @@
 import { DurableObject } from "cloudflare:workers";
 import {
   DIFFICULTIES,
+  FEEDBACK_CATEGORIES,
+  type AdminFeedback,
+  type FeedbackCategory,
+  type MyFeedback,
   type AdminOverview,
   type AdminUser,
   type Difficulty,
@@ -13,11 +17,12 @@ import {
   type TableMode,
 } from "../shared/protocol.ts";
 import {
-  ADMIN, AUTH, BLIND_LEVELS, BOT, BUYIN_MAX_BB, BUYIN_MIN_BB, CHIPS, CLIENT_VERSION, MAX_SEATS, MIN_CLIENT_VERSION, RECORDS, ROOM,
+  ADMIN, AUTH, BLIND_LEVELS, BOT, BUYIN_MAX_BB, BUYIN_MIN_BB, CHIPS, CLIENT_VERSION, FEEDBACK, MAX_SEATS, MIN_CLIENT_VERSION, RECORDS, ROOM,
   TIMING, buyinRange, isLevel,
 } from "../shared/rules.ts";
 import { hashPassword, randomHex, safeEqual, sha256Hex } from "./crypto.ts";
-import { Records, dayOf, nextMidnight } from "./records.ts";
+import { FeedbackStore, cleanText } from "./feedback.ts";
+import { Records, dayOf, dayStart, nextMidnight } from "./records.ts";
 import type { HandReport, RoomOptions } from "./room.ts";
 import type { SeatRequest } from "./table.ts";
 
@@ -52,6 +57,7 @@ export interface AuthUser {
 export class Lobby extends DurableObject<Env> {
   private sql: SqlStorage;
   private records: Records;
+  private feedback: FeedbackStore;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -123,6 +129,7 @@ export class Lobby extends DurableObject<Env> {
       );
     `);
     this.records = new Records(this.sql);
+    this.feedback = new FeedbackStore(this.sql);
   }
 
   private get maintenance(): boolean {
@@ -367,6 +374,44 @@ export class Lobby extends DurableObject<Env> {
     return true;
   }
 
+  // ───────── 건의 사항 ─────────
+
+  myFeedback(userId: number): MyFeedback[] {
+    return this.feedback.mine(userId);
+  }
+
+  sendFeedback(userId: number, category: unknown, body: unknown): Result<null> {
+    this.records.countRequests(0, 1);
+    if (!FEEDBACK_CATEGORIES.includes(category as FeedbackCategory)) return fail(400, "종류가 잘못됐습니다");
+    const text = cleanText(body);
+    if (text.length < FEEDBACK.bodyMin || text.length > FEEDBACK.bodyMax) {
+      return fail(400, `내용은 ${FEEDBACK.bodyMin}~${FEEDBACK.bodyMax}자로 적어 주세요`);
+    }
+    // 요청을 처리하는 사이에 정지·삭제됐을 수 있다
+    if (!this.user(userId) || this.banOf(userId) !== null) return fail(403, "정지된 계정입니다");
+    const now = Date.now();
+    if (this.feedback.countSince(userId, dayStart(now)) >= FEEDBACK.perDay) {
+      return fail(429, `건의는 하루 ${FEEDBACK.perDay}개까지 보낼 수 있습니다`);
+    }
+    this.feedback.add(userId, category as FeedbackCategory, text, now);
+    return ok(null);
+  }
+
+  adminFeedback(done: boolean): AdminFeedback[] {
+    return this.feedback.list(done);
+  }
+
+  adminUpdateFeedback(id: unknown, reply: unknown, done: unknown): Result<null> {
+    const text = cleanText(reply);
+    if (!Number.isInteger(id) || typeof done !== "boolean") return fail(400, "잘못된 요청입니다");
+    if (text.length > FEEDBACK.replyMax) return fail(400, `답변은 ${FEEDBACK.replyMax}자까지입니다`);
+    return this.feedback.update(id as number, text, done) ? ok(null) : fail(404, "없는 글입니다");
+  }
+
+  adminDeleteFeedback(id: unknown): Result<null> {
+    return Number.isInteger(id) && this.feedback.remove(id as number) ? ok(null) : fail(404, "없는 글입니다");
+  }
+
   // ───────── 관리자 ─────────
 
   async claimAdmin(userId: number, key: unknown): Promise<Result<null>> {
@@ -397,6 +442,7 @@ export class Lobby extends DurableObject<Env> {
     return {
       maintenance: this.maintenance,
       users: this.one<{ n: number }>("SELECT COUNT(*) AS n FROM users")!.n,
+      openFeedback: this.feedback.openCount(),
       usage: this.records.usageToday(),
       tables,
     };
@@ -500,7 +546,7 @@ export class Lobby extends DurableObject<Env> {
     this.ctx.storage.transactionSync(() => {
       this.records.deleteUser(user.id, user.nickname);
       // 착석 기록을 지우면 나중에 도착하는 칩 반환은 아무 일도 하지 않는다
-      for (const table of ["seats", "sessions", "ledger", "bans"]) {
+      for (const table of ["seats", "sessions", "ledger", "bans", "feedback"]) {
         this.sql.exec(`DELETE FROM ${table} WHERE user_id = ?`, user.id);
       }
       for (const key of [user.nickname.toLowerCase(), `#admin:${user.id}`, `#room:${user.id}`]) {
@@ -542,6 +588,7 @@ export class Lobby extends DurableObject<Env> {
             ["테이블 (AI / 방)", `${count("SELECT COUNT(*) AS n FROM tables WHERE mode = 'ai'")} / ${count("SELECT COUNT(*) AS n FROM tables WHERE mode <> 'ai'")}`],
             ["앉아 있는 유저", count("SELECT COUNT(*) AS n FROM seats")],
             ["저장된 핸드", count("SELECT COUNT(*) AS n FROM hands")],
+            ["건의 (미처리 / 전체)", `${count("SELECT COUNT(*) AS n FROM feedback WHERE done = 0")} / ${count("SELECT COUNT(*) AS n FROM feedback")}`],
             ["칩 이동 기록", count("SELECT COUNT(*) AS n FROM ledger")],
           ],
         },

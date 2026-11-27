@@ -82,6 +82,11 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
 
   if (route === "GET /api/me") return json(await lobby.me(user.id));
   if (route === "POST /api/table/ai") return valueOf(await lobby.startAi(user.id, await readBody(request)));
+  if (route === "GET /api/feedback") return json(await lobby.myFeedback(user.id));
+  if (route === "POST /api/feedback") {
+    const { category, body } = await readBody(request);
+    return valueOf(await lobby.sendFeedback(user.id, category, body));
+  }
   if (route === "GET /api/rooms") return json(await lobby.rooms());
   if (route === "POST /api/rooms") return valueOf(await lobby.createRoom(user.id, await readBody(request)));
   if (route === "POST /api/rooms/join") return valueOf(await lobby.joinRoom(user.id, await readBody(request)));
@@ -102,10 +107,13 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
     if (route === "GET /api/admin/overview") return json(await lobby.adminOverview());
     if (route === "GET /api/admin/users") return json(await lobby.adminUsers(url.searchParams.get("q") ?? ""));
     if (route === "GET /api/admin/system") return json(await lobby.adminSystem());
+    if (route === "GET /api/admin/feedback") return json(await lobby.adminFeedback(url.searchParams.get("done") === "1"));
     if (request.method === "POST") {
       const body = await readBody(request);
       if (url.pathname === "/api/admin/chips") return valueOf(await lobby.adminAdjustChips(body.nickname, body.delta));
       if (url.pathname === "/api/admin/close") return valueOf(await lobby.adminCloseTable(body.tableId));
+      if (url.pathname === "/api/admin/feedback/update") return valueOf(await lobby.adminUpdateFeedback(body.id, body.reply, body.done));
+      if (url.pathname === "/api/admin/feedback/delete") return valueOf(await lobby.adminDeleteFeedback(body.id));
       if (url.pathname === "/api/admin/ban") return valueOf(await lobby.adminBan(user.id, body.userId, body.reason));
       if (url.pathname === "/api/admin/unban") return valueOf(await lobby.adminUnban(body.userId));
       if (url.pathname === "/api/admin/delete") return valueOf(await lobby.adminDeleteUser(user.id, body.userId, body.confirm));

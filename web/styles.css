@@ -61,6 +61,7 @@ input:not([type="range"]):not([type="checkbox"]) {
   min-height: 42px;
   width: 100%;
 }
+textarea { width: 100%; background: var(--bg); color: var(--text); font: inherit; border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px; resize: vertical; }
 input[type="range"] { width: 100%; accent-color: var(--accent); min-height: 32px; }
 input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent); margin: 0; }
 
@@ -105,6 +106,9 @@ input[type="checkbox"] { width: 20px; height: 20px; accent-color: var(--accent);
 .user-row .user-head strong { overflow-wrap: anywhere; }
 .user-badge { padding: 0 7px; border: 1px solid var(--line); border-radius: 999px; font-size: 11px; line-height: 18px; color: var(--muted); }
 .user-badge.banned { border-color: #e06666; color: #ff9a9a; }
+.user-badge.done { background: var(--text); border-color: var(--text); color: var(--bg); font-weight: 700; }
+.feedback-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.feedback-reply { padding: 8px 10px; border-left: 3px solid var(--muted); background: var(--panel); font-size: 14px; }
 .user-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .user-actions button { min-height: 36px; padding: 6px 12px; font-size: 13px; }
 button.danger { border-color: #7d3434; color: #ff9a9a; }

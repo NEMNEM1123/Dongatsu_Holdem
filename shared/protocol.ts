@@ -75,6 +75,7 @@ export interface UsageEstimate {
 export interface AdminOverview {
   maintenance: boolean;
   users: number;
+  openFeedback: number;
   usage: UsageEstimate;
   tables: { tableId: string; mode: TableMode; level: number; players: string[]; handNo: number }[];
 }
@@ -91,6 +92,23 @@ export interface AdminUser {
   banReason: string | null;
   hands: number;
   createdAt: number;
+}
+
+export const FEEDBACK_CATEGORIES = ["bug", "idea", "etc"] as const;
+export type FeedbackCategory = (typeof FEEDBACK_CATEGORIES)[number];
+
+export interface MyFeedback {
+  id: number;
+  category: FeedbackCategory;
+  body: string;
+  done: boolean;
+  /** 관리자 답변. 없으면 빈 문자열 */
+  reply: string;
+  createdAt: number;
+}
+
+export interface AdminFeedback extends MyFeedback {
+  nickname: string;
 }
 
 export interface SystemInfo {
