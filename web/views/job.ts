@@ -2,8 +2,7 @@
  * 알바(청소하기). 칩 지급 조건과 최소 작업 시간은 서버가 확인한다.
  * 로비가 다시 그려져도 청소 중인 화면이 유지되도록 같은 요소를 계속 쓴다.
  */
-import type { MeInfo } from "../../shared/protocol.ts";
-import { CHIPS, JOB } from "../../shared/rules.ts";
+import { JOB } from "../../shared/rules.ts";
 import { api } from "../api.ts";
 import { chips, h, toast } from "../dom.ts";
 import { play } from "../sound.ts";
@@ -14,7 +13,7 @@ const SCRUB_DISTANCE = 40;
 const SUBMIT_MARGIN_MS = 500;
 const COLUMNS = 4;
 
-export function createJobPanel(context: { me: () => MeInfo; paid: () => Promise<void> }) {
+export function createJobPanel(context: { paid: () => Promise<void> }) {
   const element = h("section", { class: "panel stack job" });
   let phase: "idle" | "starting" | "working" = "idle";
   let timer = 0;
@@ -22,17 +21,11 @@ export function createJobPanel(context: { me: () => MeInfo; paid: () => Promise<
 
   const intro = () => [
     h("h2", { text: "🧹 청소 알바" }),
-    h("p", { class: "muted", text: `칩이 ${chips(CHIPS.brokeBelow)} 미만일 때, 테이블을 닦으면 ${chips(JOB.reward)}칩을 받습니다.` }),
+    h("p", { class: "muted", text: `테이블을 닦으면 ${chips(JOB.reward)}칩을 받습니다. 횟수 제한은 없습니다.` }),
   ];
 
   const paintIdle = () => {
-    const available = context.me().jobAvailable;
-    element.replaceChildren(
-      ...intro(),
-      available
-        ? h("button", { type: "button", class: "primary big", text: "청소 시작", onclick: () => void start() })
-        : h("p", { class: "job-locked", text: `지금은 칩이 충분해서 일할 수 없습니다. (잔고 ${chips(context.me().balance)})` }),
-    );
+    element.replaceChildren(...intro(), h("button", { type: "button", class: "primary big", text: "청소 시작", onclick: () => void start() }));
   };
 
   const start = async () => {

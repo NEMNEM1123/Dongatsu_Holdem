@@ -1,8 +1,8 @@
 /** 게임 수치는 전부 이 파일에 모은다. */
 
 /** 클라이언트 빌드에 박히는 버전. 서버의 MIN_CLIENT_VERSION보다 낮으면 새로고침을 유도한다. */
-export const CLIENT_VERSION = 3;
-export const MIN_CLIENT_VERSION = 3;
+export const CLIENT_VERSION = 4;
+export const MIN_CLIENT_VERSION = 4;
 
 export const MAX_SEATS = 6;
 
@@ -65,7 +65,7 @@ export const ROOM = {
   spectatorPassLimit: 100,
 } as const;
 
-/** 알바(청소하기). 잔고가 CHIPS.brokeBelow 미만일 때만 일할 수 있다 */
+/** 알바(청소하기). 횟수 제한 없이 할 수 있다. 칩을 받는 속도는 minMs가 정한다 */
 export const JOB = {
   reward: 1_000,
   /** 닦아야 하는 얼룩 수 */
@@ -81,10 +81,8 @@ export const JOB = {
 export const CHIPS = {
   start: 10_000,
   daily: 1_000,
-  /** 총 칩이 이 값보다 적으면 "바닥"으로 본다 (가장 낮은 바이인) */
+  /** 잔고가 이 값(가장 낮은 바이인)보다 적으면 로비에서 알바를 안내한다 */
   brokeBelow: BLIND_LEVELS[0].bb * BUYIN_MIN_BB,
-  restoreTo: 2_000,
-  restoreAfterMs: 10 * 60_000,
 } as const;
 
 export const AUTH = {

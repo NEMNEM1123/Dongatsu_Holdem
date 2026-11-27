@@ -130,27 +130,10 @@ export const lobbyView: View = async (root) => {
   let me = await api<MeInfo>("me");
   checkVersion(me.minClientVersion);
   let board: Leaderboard | null = null;
-  let clockOffset = me.serverNow - Date.now();
-  const restoreText = h("p", { class: "muted small" });
-  let restoring = false;
 
   const refreshMe = async () => {
     me = await api<MeInfo>("me");
-    clockOffset = me.serverNow - Date.now();
     render();
-  };
-
-  const paintRestore = () => {
-    if (me.restoreAt === null) return;
-    const left = Math.ceil((me.restoreAt - Date.now() - clockOffset) / 1000);
-    restoreText.textContent =
-      left > 0
-        ? `칩이 바닥났습니다. ${Math.floor(left / 60)}분 ${left % 60}초 뒤 ${chips(CHIPS.restoreTo)}칩으로 복구됩니다.`
-        : "칩을 복구하는 중…";
-    if (left <= 0 && !restoring) {
-      restoring = true;
-      void refreshMe().catch(() => {}).finally(() => (restoring = false));
-    }
   };
 
   const claimDaily = async () => {
@@ -166,7 +149,7 @@ export const lobbyView: View = async (root) => {
   let buyin = 0;
   let disposed = false;
   const rooms = createRoomPanel({ me: () => me, rerender: () => render() });
-  const job = createJobPanel({ me: () => me, paid: () => refreshMe() });
+  const job = createJobPanel({ paid: () => refreshMe() });
 
   const startAi = async () => {
     try {
@@ -228,7 +211,7 @@ export const lobbyView: View = async (root) => {
       (v) => set("mode", v),
     );
     const broke =
-      me.jobAvailable && prefs.mode !== "job"
+      me.balance < CHIPS.brokeBelow && prefs.mode !== "job"
         ? h(
             "div",
             { class: "callout" },
@@ -325,7 +308,6 @@ export const lobbyView: View = async (root) => {
             onclick: () => void claimDaily(),
           }),
         ),
-        me.restoreAt !== null && restoreText,
         me.maintenance && me.isAdmin && h("p", { class: "muted small", text: "점검 모드입니다. 관리자만 게임을 시작할 수 있습니다." }),
         tutorialCard(),
         playPanel(),
@@ -342,8 +324,6 @@ export const lobbyView: View = async (root) => {
 
   render();
   if (prefs.mode === "room") void rooms.refresh();
-  paintRestore();
-  const restoreTimer = window.setInterval(paintRestore, 1000);
   void api<Leaderboard>("leaderboard")
     .then((value) => {
       board = value;
@@ -366,7 +346,6 @@ export const lobbyView: View = async (root) => {
 
   return () => {
     disposed = true;
-    clearInterval(restoreTimer);
     job.dispose();
     clearTimeout(recheckTimer);
   };

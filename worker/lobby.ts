@@ -41,7 +41,6 @@ type UserRow = {
   balance: number;
   is_admin: number;
   daily_day: string | null;
-  broke_since: number | null;
 };
 
 type SeatRow = { seat_id: string; user_id: number; table_id: string; mode: TableMode; level: number; chips: number };
@@ -73,8 +72,7 @@ export class Lobby extends DurableObject<Env> {
         balance INTEGER NOT NULL CHECK (balance >= 0),
         is_admin INTEGER NOT NULL DEFAULT 0,
         created_at INTEGER NOT NULL,
-        daily_day TEXT,
-        broke_since INTEGER
+        daily_day TEXT
       );
       CREATE TABLE IF NOT EXISTS sessions (
         token_hash TEXT PRIMARY KEY,
@@ -280,14 +278,11 @@ export class Lobby extends DurableObject<Env> {
   // ───────── 내 정보 ─────────
 
   async me(userId: number): Promise<MeInfo> {
-    if (this.refreshBroke(userId)) await this.leaderboardChanged();
     const user = this.user(userId)!;
     const seat = this.seatOf(userId);
     return {
       maintenance: this.maintenance,
       dailyAvailable: user.daily_day !== dayOf(Date.now()),
-      restoreAt: user.broke_since === null ? null : user.broke_since + CHIPS.restoreAfterMs,
-      jobAvailable: !seat && user.balance < CHIPS.brokeBelow,
       serverNow: Date.now(),
       id: user.id,
       nickname: user.nickname,
@@ -296,30 +291,6 @@ export class Lobby extends DurableObject<Env> {
       minClientVersion: MIN_CLIENT_VERSION,
       seat: seat ? { tableId: seat.table_id, mode: seat.mode, level: seat.level, chips: seat.chips } : null,
     };
-  }
-
-  /**
-   * 총 칩이 바닥난 시각을 기록하고, 시간이 지났으면 최소 칩을 채운다.
-   * 칩을 채웠으면 true.
-   */
-  private refreshBroke(userId: number): boolean {
-    const user = this.user(userId)!;
-    const total = user.balance + (this.seatOf(userId)?.chips ?? 0);
-    if (total >= CHIPS.brokeBelow) {
-      if (user.broke_since !== null) this.sql.exec("UPDATE users SET broke_since = NULL WHERE id = ?", userId);
-      return false;
-    }
-    if (this.seatOf(userId)) return false;
-    if (user.broke_since === null) {
-      this.sql.exec("UPDATE users SET broke_since = ? WHERE id = ?", Date.now(), userId);
-      return false;
-    }
-    if (Date.now() < user.broke_since + CHIPS.restoreAfterMs) return false;
-    this.ctx.storage.transactionSync(() => {
-      this.sql.exec("UPDATE users SET broke_since = NULL WHERE id = ?", userId);
-      this.moveChips(userId, CHIPS.restoreTo - user.balance, "restore");
-    });
-    return true;
   }
 
   async claimDaily(userId: number): Promise<Result<{ amount: number }>> {
@@ -333,7 +304,6 @@ export class Lobby extends DurableObject<Env> {
       return row !== null;
     });
     if (!claimed) return fail(409, "오늘 출석 칩은 이미 받았습니다");
-    this.refreshBroke(userId);
     await this.leaderboardChanged();
     return ok({ amount: CHIPS.daily });
   }
@@ -344,7 +314,6 @@ export class Lobby extends DurableObject<Env> {
     const user = this.user(userId);
     if (!user || this.banOf(userId) !== null) return "정지된 계정입니다";
     if (this.seatOf(userId)) return "테이블에 앉아 있는 동안에는 일할 수 없습니다";
-    if (user.balance >= CHIPS.brokeBelow) return `알바는 칩이 ${CHIPS.brokeBelow.toLocaleString("ko-KR")} 미만일 때만 할 수 있습니다`;
     return null;
   }
 
@@ -367,7 +336,6 @@ export class Lobby extends DurableObject<Env> {
       if (!problem) this.moveChips(userId, JOB.reward, "job");
     });
     if (problem) return fail(409, problem);
-    this.refreshBroke(userId);
     await this.leaderboardChanged();
     return ok({ amount: JOB.reward });
   }
@@ -499,7 +467,6 @@ export class Lobby extends DurableObject<Env> {
     if (!user) return fail(404, "없는 사용자입니다");
     if (user.balance + (delta as number) < 0) return fail(409, `잔고(${user.balance})보다 많이 뺄 수 없습니다`);
     this.ctx.storage.transactionSync(() => this.moveChips(user.id, delta as number, "admin"));
-    this.refreshBroke(user.id);
     await this.leaderboardChanged();
     return ok({ balance: this.user(user.id)!.balance });
   }
@@ -659,8 +626,7 @@ export class Lobby extends DurableObject<Env> {
           title: "칩·계정",
           rows: [
             ["시작 칩 / 출석 칩", `${num(CHIPS.start)} / ${num(CHIPS.daily)}`],
-            ["바닥 복구", `${num(CHIPS.brokeBelow)} 미만이면 ${CHIPS.restoreAfterMs / 60_000}분 뒤 ${num(CHIPS.restoreTo)}`],
-            ["알바", `${num(CHIPS.brokeBelow)} 미만이면 청소 1번에 ${num(JOB.reward)}`],
+            ["알바", `청소 1번에 ${num(JOB.reward)} (횟수 제한 없음, 최소 ${sec(JOB.minMs)})`],
             ["로그인 유지", `${AUTH.sessionMs / 86_400_000}일`],
             ["로그인 잠금", `${AUTH.loginMaxFailures}회 실패 시 ${AUTH.loginLockMs / 60_000}분`],
             ["핸드 기록 보관", `${RECORDS.keepHandsMs / 86_400_000}일`],
@@ -739,7 +705,6 @@ export class Lobby extends DurableObject<Env> {
       return seat?.user_id;
     });
     if (userId === undefined) return;
-    this.refreshBroke(userId);
     await this.leaderboardChanged();
   }
 

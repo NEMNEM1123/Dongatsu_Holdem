@@ -16,10 +16,6 @@ export interface MeInfo {
   maintenance: boolean;
   /** 오늘 출석 칩을 아직 안 받음 */
   dailyAvailable: boolean;
-  /** 칩이 바닥난 경우 복구되는 시각 */
-  restoreAt: number | null;
-  /** 칩이 바닥나 알바를 할 수 있음 */
-  jobAvailable: boolean;
   /** 시계 차이 보정용 */
   serverNow: number;
   /** 앉아 있는 테이블 */
