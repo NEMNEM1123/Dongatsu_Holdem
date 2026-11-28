@@ -1,10 +1,11 @@
 import type { HandEvent, Street } from "../../shared/engine.ts";
-import type { HandDetail, Leaderboard, MyRecords, RankRow } from "../../shared/protocol.ts";
+import type { HandDetail, Leaderboard, MyRecords, PlayStatsInfo, RankRow } from "../../shared/protocol.ts";
 import { api } from "../api.ts";
 import { go, type View } from "../app.ts";
 import { cardEl } from "../cards.ts";
 import { chips, h, toast } from "../dom.ts";
 import { blindText } from "./lobby.ts";
+import { playStatsPanel } from "../play-stats.ts";
 
 const STREETS: Record<Street, string> = { preflop: "프리플랍", flop: "플랍", turn: "턴", river: "리버", complete: "종료" };
 
@@ -64,8 +65,8 @@ function replay(detail: HandDetail): HTMLElement {
 }
 
 export const recordsView: View = async (root) => {
-  const [board, mine] = await Promise.all([api<Leaderboard>("leaderboard"), api<MyRecords>("records")]);
-  let tab: "board" | "mine" = "board";
+  const [board, mine, stats] = await Promise.all([api<Leaderboard>("leaderboard"), api<MyRecords>("records"), api<PlayStatsInfo>("stats")]);
+  let tab: "board" | "mine" | "server" = "board";
   let period: "chips" | "today" | "week" | "all" = "chips";
   const open = new Map<string, HandDetail>();
   let expanded: string | null = null;
@@ -144,8 +145,8 @@ export const recordsView: View = async (root) => {
         "main",
         { class: "page" },
         h("header", { class: "topbar" }, h("button", { class: "ghost", text: "← 로비", onclick: () => go("/") }), h("h1", { class: "logo", text: "기록" }), h("span")),
-        tabs([["board", "리더보드"], ["mine", "내 기록"]], tab, (v) => (tab = v)),
-        tab === "board" ? boardPanel() : minePanel(),
+        tabs([["board", "리더보드"], ["mine", "내 기록"], ["server", "서버 통계"]], tab, (v) => (tab = v)),
+        tab === "board" ? boardPanel() : tab === "mine" ? minePanel() : playStatsPanel(stats),
       ),
     );
   };

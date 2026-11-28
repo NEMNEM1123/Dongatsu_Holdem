@@ -1,7 +1,9 @@
 import { AUTH } from "../shared/rules.ts";
 import type { AuthUser, Result } from "./lobby.ts";
 
+export { BlackjackTable } from "./blackjack-table.ts";
 export { Lobby } from "./lobby.ts";
+export { OneCardTable } from "./onecard-table.ts";
 export { Table } from "./table.ts";
 
 const COOKIE = "session";
@@ -93,7 +95,25 @@ async function handleApi(request: Request, env: Env, url: URL): Promise<Response
   if (route === "POST /api/rooms/watch") return valueOf(await lobby.watchRoom(user.id, await readBody(request)));
   if (route === "POST /api/job/start") return valueOf(await lobby.startJob(user.id));
   if (route === "POST /api/job/finish") return valueOf(await lobby.finishJob(user.id));
+  if (route === "GET /api/onecard/rooms") return json(await lobby.oneCardRooms());
+  if (route === "POST /api/onecard/ai") return valueOf(await lobby.startOneCardAi(user.id, await readBody(request)));
+  if (route === "POST /api/onecard/rooms") return valueOf(await lobby.createOneCardRoom(user.id, await readBody(request)));
+  if (route === "POST /api/onecard/rooms/join") return valueOf(await lobby.joinOneCardRoom(user.id, await readBody(request)));
+  if (route === "GET /api/blackjack/rooms") return json(await lobby.blackjackRooms());
+  if (route === "POST /api/blackjack/table/ai") return valueOf(await lobby.startBlackjackAi(user.id, await readBody(request)));
+  if (route === "POST /api/blackjack/rooms") return valueOf(await lobby.createBlackjackRoom(user.id, await readBody(request)));
+  if (route === "POST /api/blackjack/rooms/join") return valueOf(await lobby.joinBlackjackRoom(user.id, await readBody(request)));
+  if (route === "GET /api/blackjack") return json(await lobby.blackjack(user.id));
+  if (route === "POST /api/blackjack/start") {
+    const { bet } = await readBody(request);
+    return valueOf(await lobby.startBlackjack(user.id, bet));
+  }
+  if (route === "POST /api/blackjack/act") {
+    const { id, version, move } = await readBody(request);
+    return valueOf(await lobby.actBlackjack(user.id, id, version, move));
+  }
   if (route === "POST /api/daily") return valueOf(await lobby.claimDaily(user.id));
+  if (route === "GET /api/stats") return json(await lobby.playStats());
   if (route === "GET /api/leaderboard") return json(await lobby.leaderboard());
   if (route === "GET /api/records") return json(await lobby.myRecords(user.id));
   if (route === "GET /api/hand") {
@@ -140,6 +160,10 @@ async function handleSocket(request: Request, env: Env, url: URL): Promise<Respo
   forwarded.headers.set("x-user-id", String(user.id));
   const table = /^\/ws\/table\/([0-9a-f]{24})$/.exec(url.pathname);
   if (table) return env.TABLE.get(env.TABLE.idFromName(table[1]!)).fetch(forwarded);
+  const oneCard = /^\/ws\/onecard\/([0-9a-f]{24})$/.exec(url.pathname);
+  if (oneCard) return env.ONECARD.get(env.ONECARD.idFromName(oneCard[1]!)).fetch(forwarded);
+  const blackjack = /^\/ws\/blackjack\/([0-9a-f]{24})$/.exec(url.pathname);
+  if (blackjack) return env.BLACKJACK.get(env.BLACKJACK.idFromName(blackjack[1]!)).fetch(forwarded);
   return errorJson(404, "없는 주소입니다");
 }
 

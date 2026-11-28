@@ -17,6 +17,8 @@ export interface Table {
 export type Step =
   | { kind: "info"; title: string; lines: string[]; example?: { label: string; cards: Card[] }[] }
   | { kind: "ranks"; title: string; lines: string[] }
+  /** 블랙잭 연습. dealer는 앞면 카드만. askTotal이면 점수를 묻는 문제라 합계를 숨긴다 */
+  | { kind: "blackjack"; title: string; player: Card[]; dealer?: Card[]; askTotal?: boolean; situation: string; question: string; choices: Choice[] }
   | { kind: "practice"; title: string; table: Table; situation: string; question: string; choices: Choice[] }
   | { kind: "quiz"; title: string; board: Card[]; hands: { label: string; cards: Card[] }[]; answer: number; why: string };
 
@@ -158,6 +160,7 @@ export const STEPS: readonly Step[] = [
       "AI 대전: 혼자서 바로 연습할 수 있습니다. 처음에는 '쉬움'과 10/20을 추천합니다.",
       "방 게임: 방을 만들거나 들어가서 친구와 겨룹니다. 다른 방을 관전할 수도 있습니다.",
       "알바: 칩이 부족하면 청소를 해서 벌 수 있습니다. 횟수 제한은 없습니다.",
+      "블랙잭: 로비의 블랙잭 탭에서 딜러와 1:1로 겨룹니다. 홀덤과는 다른 게임입니다.",
     ],
   },
 ];

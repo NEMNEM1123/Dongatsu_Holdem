@@ -18,7 +18,7 @@ import {
   type Step,
 } from "../shared/engine.ts";
 import type { ChatLine, CloseReason, Difficulty, ResultView, SeatView, TableMode, TableView } from "../shared/protocol.ts";
-import { BLIND_LEVELS, BOT, BUYIN_MAX_BB, CHAT, EMOTES, MAX_SEATS, ROOM, TIMING } from "../shared/rules.ts";
+import { BLIND_LEVELS, BOT, BUYIN_MAX_BB, CHAT, EMOTES, MAX_SEATS, PLAY_STATS, ROOM, TIMING } from "../shared/rules.ts";
 
 export interface RoomPlayer {
   seat: number;
@@ -65,6 +65,8 @@ export interface HandReport {
     /** 쇼다운까지 간 경우의 족보 */
     hand: { score: number; name: string } | null;
   }[];
+  /** 서버 플레이 통계에 더할 값. 예전에 저장해 둔 보고에는 없다 */
+  play?: { ms: number; turns: number };
   history: {
     blinds: { sb: number; bb: number };
     button: number;
@@ -116,6 +118,10 @@ export interface RoomState {
   waiting?: boolean;
   /** 마지막으로 Lobby에 알린 방 정보 */
   announced?: string;
+  /** 플레이 통계: 이번 핸드의 시간을 세기 시작한 시각, 앞 핸드가 끝난 시각, 아직 보고하지 않은 사람의 턴 수 */
+  countFrom?: number;
+  lastHandEndAt?: number;
+  handTurns?: number;
   /** 이번 핸드 뒤에 테이블을 닫는다 */
   closing: CloseReason | null;
   closed: boolean;
@@ -720,6 +726,9 @@ export class Room {
       if (this.state.handNo > 0) p.timebankMs = Math.min(TIMING.timebankMaxMs, p.timebankMs + TIMING.timebankRechargeMs);
     }
     this.state.handNo++;
+    const last = this.state.lastHandEndAt;
+    this.state.countFrom = last !== undefined && this.now - last <= PLAY_STATS.handGapMs ? last : this.now;
+    this.state.handTurns = 0;
     this.state.button = button;
     this.state.roster = players.map((p) => ({ seat: p.seat, id: p.id, userId: p.userId, seatId: p.seatId, name: p.name }));
     this.state.history = [];
@@ -743,7 +752,12 @@ export class Room {
     for (const event of step.events) {
       this.out.events.push(event);
       this.state.history.push(event);
-      if (event.type === "action") this.state.lastActions[event.seat] = { action: event.action, to: event.to };
+      if (event.type === "action") {
+        this.state.lastActions[event.seat] = { action: event.action, to: event.to };
+        if (this.state.roster.some((r) => r.seat === event.seat && r.userId !== null)) {
+          this.state.handTurns = (this.state.handTurns ?? 0) + 1;
+        }
+      }
       if (event.type === "street") this.state.lastActions = {};
     }
     if (step.state.street === "complete") this.endHand();
@@ -799,6 +813,7 @@ export class Room {
       level: this.state.level,
       endedAt: this.now,
       players,
+      play: { ms: players.length * this.playedMs(), turns: this.state.handTurns ?? 0 },
       history: {
         blinds: { sb: hand.sb, bb: hand.bb },
         button: hand.button,
@@ -810,6 +825,11 @@ export class Room {
         events: this.state.history.slice(),
       },
     };
+  }
+
+  /** 이번 핸드에서 한 사람이 플레이한 시간 */
+  private playedMs(): number {
+    return this.now - (this.state.countFrom ?? this.now);
   }
 
   private pushReport(report: HandReport): void {
@@ -830,6 +850,7 @@ export class Room {
     this.pushReport({
       ...base,
       key: `${base.key}:${player.userId}`,
+      play: { ms: this.playedMs(), turns: this.state.handTurns ?? 0 },
       players: [
         {
           userId: player.userId!,
@@ -843,6 +864,7 @@ export class Room {
         },
       ],
     });
+    this.state.handTurns = 0;
     // 핸드 종료 때 다시 기록되지 않게 명단에서 뺀다 (이름은 history에 이미 담겼다)
     const entry = this.state.roster.find((r) => r.id === player.id)!;
     entry.userId = null;
@@ -857,6 +879,8 @@ export class Room {
       if (hp) player.stack = hp.stack;
     }
     this.pushReport(this.report());
+    this.state.handTurns = 0;
+    this.state.lastHandEndAt = this.now;
     observeHand(this.state.memory, hand.players, this.state.history);
 
     for (const player of this.state.players.slice()) {

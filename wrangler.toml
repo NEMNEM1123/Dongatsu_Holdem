@@ -15,6 +15,18 @@ class_name = "Lobby"
 name = "TABLE"
 class_name = "Table"
 
+[[durable_objects.bindings]]
+name = "ONECARD"
+class_name = "OneCardTable"
+
+[[durable_objects.bindings]]
+name = "BLACKJACK"
+class_name = "BlackjackTable"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["Lobby", "Table"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["OneCardTable", "BlackjackTable"]

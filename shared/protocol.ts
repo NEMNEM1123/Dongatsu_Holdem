@@ -1,4 +1,5 @@
 /** 클라이언트와 서버가 주고받는 데이터 형태 */
+import type { BlackjackOutcome } from "./blackjack.ts";
 import type { Card } from "./cards.ts";
 import type { Action, ActionKind, HandEvent, LegalActions, Pot, Street } from "./engine.ts";
 
@@ -6,6 +7,23 @@ export type TableMode = "ai" | "room";
 export type Difficulty = "easy" | "normal" | "hard";
 
 export const DIFFICULTIES: readonly Difficulty[] = ["easy", "normal", "hard"];
+
+/** 블랙잭 화면에 보내는 내용. 덱과 진행 중인 딜러의 뒷면 카드는 넣지 않는다 */
+export interface BlackjackView {
+  id: string;
+  /** 같은 요청이 두 번 처리되지 않게, 행동할 때 그대로 돌려보낸다 */
+  version: number;
+  bet: number;
+  player: Card[];
+  /** 진행 중이면 앞면 한 장뿐 */
+  dealer: Card[];
+  playerTotal: number;
+  dealerTotal: number;
+  outcome: BlackjackOutcome | null;
+  /** 끝난 판에서 잔고로 돌아온 칩 (건 칩 포함) */
+  payout: number;
+  canDouble: boolean;
+}
 
 export interface MeInfo {
   id: number;
@@ -20,7 +38,115 @@ export interface MeInfo {
   serverNow: number;
   /** 앉아 있는 테이블 */
   seat: { tableId: string; mode: TableMode; level: number; chips: number } | null;
+  /** 참가 중인 원카드 방 */
+  oneCard: string | null;
+  /** 앉아 있는 블랙잭 테이블 */
+  blackjackTable: string | null;
 }
+
+// ───────── 블랙잭 테이블 ─────────
+
+export type GameTableMode = "ai" | "room";
+
+export interface BlackjackRoomSummary {
+  tableId: string;
+  title: string;
+  host: string;
+  locked: boolean;
+  players: number;
+}
+
+/** 한 사람에게 보내는 테이블 화면. 덱과 진행 중인 딜러의 뒷면 카드는 넣지 않는다 */
+export interface BlackjackTableView {
+  tableId: string;
+  mode: GameTableMode;
+  title: string;
+  phase: "betting" | "playing" | "result";
+  roundNo: number;
+  version: number;
+  dealer: Card[];
+  dealerHidden: boolean;
+  dealerTotal: number;
+  seats: {
+    name: string;
+    isBot: boolean;
+    connected: boolean;
+    /** 테이블 위 칩. AI는 null */
+    stack: number | null;
+    bet: number;
+    hand: Card[];
+    total: number;
+    outcome: BlackjackOutcome | null;
+    payout: number;
+  }[];
+  turn: number | null;
+  you: { seat: number; stack: number; canDouble: boolean };
+  deadline: number | null;
+  serverNow: number;
+}
+
+export type BlackjackClientMessage =
+  | { t: "bet"; roundNo: number; amount: number }
+  | { t: "act"; version: number; move: "hit" | "stand" | "double" }
+  | { t: "leave" };
+
+export type BlackjackServerMessage =
+  | { t: "state"; view: BlackjackTableView; minClientVersion: number }
+  | { t: "error"; message: string }
+  | { t: "closed"; reason: CloseReason };
+
+// ───────── 원카드 ─────────
+
+export type OneCardMode = GameTableMode;
+
+export interface OneCardRoomSummary {
+  tableId: string;
+  title: string;
+  host: string;
+  stake: number;
+  locked: boolean;
+  started: boolean;
+  players: number;
+}
+
+export interface OneCardLog {
+  id: number;
+  text: string;
+}
+
+/** 한 사람에게 보내는 원카드 화면. 다른 사람은 손패 수만 담는다 */
+export interface OneCardView {
+  tableId: string;
+  mode: OneCardMode;
+  title: string;
+  stake: number;
+  /** 1등이 받는 칩 */
+  prize: number;
+  waiting: boolean;
+  canStart: boolean;
+  seats: { name: string; isBot: boolean; isHost: boolean; connected: boolean; count: number; out: boolean }[];
+  you: { seat: number; hand: Card[]; playable: Card[] };
+  table: { top: Card; suit: number | null; attack: number; dir: 1 | -1; turn: number; turnNo: number; deckCount: number } | null;
+  /** 손패가 한 장 남아 "원카드" 외치기를 기다리는 자리 */
+  callSeat: number | null;
+  deadline: number | null;
+  log: OneCardLog[];
+  /** winnerSeat가 -1이면 AI전에서 파산해 끝난 것 */
+  result: { winnerSeat: number; winnerName: string; prize: number } | null;
+  serverNow: number;
+}
+
+export type OneCardClientMessage =
+  | { t: "play"; turnNo: number; card: Card; suit?: number }
+  | { t: "draw"; turnNo: number }
+  | { t: "call" }
+  | { t: "start" }
+  | { t: "leave" };
+
+export type OneCardServerMessage =
+  | { t: "state"; view: OneCardView; minClientVersion: number }
+  | { t: "error"; message: string }
+  | { t: "closed"; reason: CloseReason };
 
 // ───────── 기록·리더보드·관리 ─────────
 
@@ -63,6 +189,16 @@ export interface HandDetail {
   button: number;
   seats: { seat: number; name: string; stack: number }[];
   events: HandEvent[];
+}
+
+export const PLAY_GAMES = ["holdem", "blackjack", "onecard"] as const;
+export type PlayGame = (typeof PLAY_GAMES)[number];
+
+/** 서버 전체 합계. 시간은 사람 한 명당 더한다 */
+export interface PlayStatsInfo {
+  /** 집계를 시작한 시각 */
+  since: number;
+  games: { game: PlayGame; ms: number; turns: number }[];
 }
 
 export interface UsageEstimate {

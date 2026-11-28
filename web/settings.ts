@@ -44,7 +44,8 @@ function soundRow(label: string, onKey: "bgm" | "sfx", volumeKey: "bgmVolume" | 
   );
 }
 
-export function openSettings(options: { isAdmin?: boolean } = {}): void {
+/** onLogout이 있으면(로비 첫 화면) 건의 사항과 로그아웃도 보여준다 */
+export function openSettings(options: { isAdmin?: boolean; onLogout?: () => void } = {}): void {
   close?.();
   const dismiss = () => close?.();
   const closeButton = h("button", { type: "button", class: "primary", text: "닫기", onclick: dismiss });
@@ -61,7 +62,9 @@ export function openSettings(options: { isAdmin?: boolean } = {}): void {
       h("h3", { text: "화면" }),
       h("div", { class: "setting setting-head" }, h("span", { text: "카드 무늬 색" }), deckToggle()),
       h("p", { class: "muted small", text: "설정은 이 브라우저에만 저장됩니다." }),
+      options.onLogout ? h("button", { type: "button", text: "💬 건의 사항 보내기", onclick: () => go("/feedback") }) : null,
       options.isAdmin ? h("button", { type: "button", text: "개발자 메뉴", onclick: () => go("/admin") }) : null,
+      options.onLogout ? h("button", { type: "button", text: "로그아웃", onclick: () => (dismiss(), options.onLogout!()) }) : null,
       closeButton,
     ),
   );

@@ -20,7 +20,6 @@ export function createJobPanel(context: { paid: () => Promise<void> }) {
   let disposed = false;
 
   const intro = () => [
-    h("h2", { text: "🧹 청소 알바" }),
     h("p", { class: "muted", text: `테이블을 닦으면 ${chips(JOB.reward)}칩을 받습니다. 횟수 제한은 없습니다.` }),
   ];
 

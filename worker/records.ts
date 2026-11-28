@@ -155,8 +155,9 @@ export class Records {
   computeLeaderboard(now: number): void {
     const chips = this.sql
       .exec<{ nickname: string; value: number }>(
-        `SELECT u.nickname, u.balance + COALESCE(s.chips, 0) AS value
-         FROM users u LEFT JOIN seats s ON s.user_id = u.id
+        `SELECT u.nickname, u.balance + COALESCE(s.chips, 0) + COALESCE(b.bet, 0) + COALESCE(o.stake, 0) + COALESCE(t.chips, 0) AS value
+         FROM users u LEFT JOIN seats s ON s.user_id = u.id LEFT JOIN blackjack_games b ON b.user_id = u.id
+         LEFT JOIN onecard_seats o ON o.user_id = u.id LEFT JOIN bj_seats t ON t.user_id = u.id
          WHERE u.id NOT IN (SELECT user_id FROM bans)
          ORDER BY value DESC, u.id LIMIT ?`,
         RECORDS.leaderboardSize,

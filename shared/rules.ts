@@ -67,7 +67,7 @@ export const ROOM = {
 
 /** 알바(청소하기). 횟수 제한 없이 할 수 있다. 칩을 받는 속도는 minMs가 정한다 */
 export const JOB = {
-  reward: 100,
+  reward: 250,
   /** 닦아야 하는 얼룩 수 */
   stains: 12,
   /** 얼룩 하나를 지우는 데 필요한 문지르기 횟수 */
@@ -76,6 +76,68 @@ export const JOB = {
   minMs: 12_000,
   /** 시작하고 이 시간이 지나면 다시 시작해야 한다 */
   expireMs: 10 * 60_000,
+} as const;
+
+/** 블랙잭(딜러와 1:1). 블랙잭은 3:2로 지급한다 */
+export const BLACKJACK = {
+  minBet: 10,
+  maxBet: 2_000,
+  /** 3:2 지급액이 정수가 되도록 이 단위로만 건다 */
+  betStep: 10,
+  /** 딜러는 이 값부터 멈춘다 (A를 11로 센 17에서도 멈춤) */
+  dealerStandsOn: 17,
+} as const;
+
+/** 블랙잭 테이블(AI 모드·방). 베팅 범위와 딜러 규칙은 BLACKJACK을 따른다 */
+export const BLACKJACK_TABLE = {
+  /** 방 하나의 사람 수 */
+  maxPlayers: 5,
+  /** AI 모드의 AI 수 */
+  maxBots: 4,
+  /** 가지고 앉을 수 있는 칩 */
+  buyins: [500, 2_000, 10_000],
+  /** 첫 베팅 뒤 다른 사람을 기다리는 시간 */
+  betMs: 20_000,
+  turnMs: 20_000,
+  /** 결과를 보여주는 시간 */
+  resultMs: 6_000,
+  /** 베팅 시간을 이만큼 연달아 놓치면 내보낸다 */
+  missedToKick: 3,
+  /** 아무도 걸지 않으면 테이블을 닫는다 */
+  idleMs: 5 * 60_000,
+  /** AI가 보여주기로 거는 금액. 실제 칩은 움직이지 않는다 */
+  botBets: [10, 50, 100, 500],
+} as const;
+
+/** 원카드. 한 방에서 한 판을 하고, 참가할 때 칩을 맡긴다 */
+export const ONECARD = {
+  minPlayers: 2,
+  maxPlayers: 4,
+  handSize: 7,
+  /** 손패가 이만큼 되면 파산 */
+  bankruptAt: 20,
+  /** 공격 카드가 쌓는 장수 */
+  attack: { two: 2, ace: 3, spadeAce: 5, blackJoker: 5, colorJoker: 7 },
+  /** "원카드"를 빼앗겼을 때 받는 장수 */
+  callPenalty: 1,
+  turnMs: 20_000,
+  /** 시간 초과가 이만큼 연속되면 탈락 */
+  timeoutsToForfeit: 2,
+  /** AI가 "원카드"를 외치기까지 걸리는 시간 */
+  botCallMinMs: 1_200,
+  botCallMaxMs: 3_000,
+  logSize: 8,
+  /** 고를 수 있는 참가 칩 */
+  stakes: [100, 500, 1_000],
+  /** AI전에서 이겼을 때 받는 비율(%, 참가 칩 포함). 키는 AI 수. 인원수 배보다 낮게 잡아 AI에게서 칩을 버는 것을 제한한다 */
+  aiPayoutPercent: { 1: 180, 2: 260, 3: 340 } as Record<number, number>,
+} as const;
+
+export const PLAY_STATS = {
+  /** 홀덤: 앞 핸드가 끝나고 이 시간 안에 다음 핸드가 시작되면 사이 시간도 플레이로 센다 */
+  handGapMs: TIMING.showdownDelayMs + 2_000,
+  /** 혼자 하는 블랙잭: 한 행동을 기다린 시간은 이만큼까지만 센다 (자리를 비운 시간 제외) */
+  soloIdleCapMs: 60_000,
 } as const;
 
 export const CHIPS = {

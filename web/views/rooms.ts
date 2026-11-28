@@ -1,15 +1,10 @@
-/** 방 게임 탭: 방 목록과 방 만들기. 목록은 자동으로 다시 묻지 않고 들어올 때와 새로고침 때만 받는다. */
+/** 홀덤 방 목록 화면과 방 만들기 화면. 목록은 자동으로 다시 묻지 않고 들어올 때와 새로고침 때만 받는다. */
 import type { MeInfo, RoomSummary } from "../../shared/protocol.ts";
 import { BLIND_LEVELS, MAX_SEATS, ROOM, TIMING, buyinRange } from "../../shared/rules.ts";
 import { api } from "../api.ts";
 import { go } from "../app.ts";
 import { chips, h, toast } from "../dom.ts";
-import { blindText, buyinField, segmented, tabBar } from "./lobby.ts";
-
-type Tab = "list" | "create";
-
-/** 테이블에 다녀와도 보던 탭을 유지한다 */
-let tab: Tab = "list";
+import { blindText, buyinField, segmented } from "./lobby.ts";
 
 export function createRoomPanel(context: { me: () => MeInfo; rerender: () => void }) {
   let list: RoomSummary[] | null = null;
@@ -34,12 +29,6 @@ export function createRoomPanel(context: { me: () => MeInfo; rerender: () => voi
     } catch (error) {
       toast((error as Error).message);
     }
-  };
-
-  const showTab = (next: Tab) => {
-    tab = next;
-    if (next === "list") void refresh();
-    context.rerender();
   };
 
   /** 입장·관전·만들기. screen은 성공했을 때 옮겨 갈 화면 */
@@ -121,7 +110,7 @@ export function createRoomPanel(context: { me: () => MeInfo; rerender: () => voi
   const listPanel = (): HTMLElement =>
     h(
       "section",
-      { class: "panel stack" },
+      { class: "panel stack room-panel" },
       h(
         "div",
         { class: "topbar" },
@@ -135,7 +124,7 @@ export function createRoomPanel(context: { me: () => MeInfo; rerender: () => voi
               "div",
               { class: "stack empty-state" },
               h("p", { class: "muted", text: "열린 방이 없습니다." }),
-              h("button", { type: "button", class: "primary", text: "첫 방 만들기", onclick: () => showTab("create") }),
+              h("button", { type: "button", class: "primary", text: "첫 방 만들기", onclick: () => go("/game/holdem/create") }),
             )
           : h("ul", { class: "room-list" }, list.map(roomItem)),
     );
@@ -182,12 +171,6 @@ export function createRoomPanel(context: { me: () => MeInfo; rerender: () => voi
 
   return {
     refresh,
-    render: (): HTMLElement =>
-      h(
-        "div",
-        { class: "play" },
-        tabBar<Tab>("방 메뉴", [{ value: "list", text: "방 목록" }, { value: "create", text: "＋ 방 만들기" }], tab, showTab, "sub"),
-        tab === "list" ? listPanel() : createPanel(),
-      ),
+    render: (screen: "rooms" | "create"): HTMLElement => (screen === "rooms" ? listPanel() : createPanel()),
   };
 }

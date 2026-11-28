@@ -1,18 +1,23 @@
 /** 튜토리얼. 서버나 칩 없이 브라우저에서만 진행한다. */
+import { handValue } from "../../shared/blackjack.ts";
 import type { Card } from "../../shared/cards.ts";
 import { handName, scoreHand } from "../../shared/evaluator.ts";
 import { go, type View } from "../app.ts";
+import { BLACKJACK_STEPS } from "../blackjack-tutorial-data.ts";
 import { cardBack, cardEl, deckToggle } from "../cards.ts";
 import { chips, h } from "../dom.ts";
 import { handRankList } from "../hand-guide.ts";
 import { STEPS, TIE, type Step } from "../tutorial-data.ts";
 
-export const TUTORIAL_DONE_KEY = "tutorialDone";
 
 const cardRow = (cards: Card[]) => h("div", { class: "tut-cards" }, cards.map((c) => cardEl(c)));
 const group = (label: string, cards: HTMLElement) => h("div", { class: "tut-group" }, h("span", { class: "label", text: label }), cards);
 
-export const tutorialView: View = (root) => {
+/** #/tutorial 은 홀덤, #/tutorial/blackjack 은 블랙잭 */
+export const tutorialView: View = (root, param) => {
+  const blackjack = param === "blackjack";
+  const steps = blackjack ? BLACKJACK_STEPS : STEPS;
+  const menu = blackjack ? "/game/blackjack" : "/game/holdem";
   let index = 0;
   /** 이번 단계에서 고른 답 */
   let picked: number | null = null;
@@ -25,13 +30,12 @@ export const tutorialView: View = (root) => {
   };
 
   const finish = () => {
-    localStorage.setItem(TUTORIAL_DONE_KEY, "1");
-    go("/");
+    go(menu);
   };
 
   /** 고른 답이 맞아 다음으로 넘어갈 수 있는지 */
   const passed = (step: Step): boolean => {
-    if (step.kind === "practice") return picked !== null && step.choices[picked]!.ok;
+    if (step.kind === "practice" || step.kind === "blackjack") return picked !== null && step.choices[picked]!.ok;
     if (step.kind === "quiz") return picked === step.answer;
     return true;
   };
@@ -47,6 +51,12 @@ export const tutorialView: View = (root) => {
         render();
       },
     });
+
+  const answers = (step: Extract<Step, { kind: "practice" | "blackjack" }>) => [
+    h("h3", { text: step.question }),
+    h("div", { class: "tut-choices" }, step.choices.map((c, i) => choiceButton(c.label, i, c.ok))),
+    picked === null ? null : h("p", { class: `tut-feedback ${passed(step) ? "right" : "wrong"}`, role: "status", text: step.choices[picked]!.feedback }),
+  ];
 
   const body = (step: Step): (HTMLElement | null)[] => {
     switch (step.kind) {
@@ -71,9 +81,20 @@ export const tutorialView: View = (root) => {
             h("span", { class: "my-hand" }, "지금 내 족보 ", h("strong", { text: handName(scoreHand([...hole, ...board])) })),
           ),
           h("p", { text: step.situation }),
-          h("h3", { text: step.question }),
-          h("div", { class: "tut-choices" }, step.choices.map((c, i) => choiceButton(c.label, i, c.ok))),
-          picked === null ? null : h("p", { class: `tut-feedback ${passed(step) ? "right" : "wrong"}`, role: "status", text: step.choices[picked]!.feedback }),
+          ...answers(step),
+        ];
+      }
+      case "blackjack": {
+        const { player, dealer, askTotal } = step;
+        return [
+          h(
+            "div",
+            { class: "tut-felt" },
+            dealer ? group(`딜러 ${handValue(dealer).total} + ?`, h("div", { class: "tut-cards" }, dealer.map((c) => cardEl(c)), cardBack())) : null,
+            group(askTotal ? "내 패" : `나 ${handValue(player).total}`, cardRow(player)),
+          ),
+          h("p", { text: step.situation }),
+          ...answers(step),
         ];
       }
       case "quiz": {
@@ -100,24 +121,24 @@ export const tutorialView: View = (root) => {
   };
 
   function render(): void {
-    const step = STEPS[index]!;
-    const last = index === STEPS.length - 1;
+    const step = steps[index]!;
+    const last = index === steps.length - 1;
     root.replaceChildren(
       h(
         "main",
         { class: "page tutorial" },
-        h("header", { class: "topbar" }, h("button", { class: "ghost", text: "← 로비", onclick: () => go("/") }), h("h1", { class: "logo", text: "튜토리얼" }), h("nav", {}, deckToggle())),
-        h("progress", { max: STEPS.length, value: index + 1, "aria-label": `${STEPS.length}단계 중 ${index + 1}단계` }),
+        h("header", { class: "topbar" }, h("button", { class: "ghost", text: "← 뒤로", onclick: () => go(menu) }), h("h1", { class: "logo", text: blackjack ? "블랙잭 배우기" : "튜토리얼" }), h("nav", {}, deckToggle())),
+        h("progress", { max: steps.length, value: index + 1, "aria-label": `${steps.length}단계 중 ${index + 1}단계` }),
         h("section", { class: "panel stack" }, h("h2", { text: step.title }), body(step)),
         h(
           "div",
           { class: "tut-nav" },
           h("button", { type: "button", text: "이전", disabled: index === 0, onclick: () => move(index - 1) }),
-          h("span", { class: "muted small num", text: `${index + 1} / ${STEPS.length}` }),
+          h("span", { class: "muted small num", text: `${index + 1} / ${steps.length}` }),
           h("button", {
             type: "button",
             class: "primary",
-            text: last ? "게임하러 가기" : "다음",
+            text: last ? (blackjack ? "블랙잭 하러 가기" : "게임하러 가기") : "다음",
             disabled: !passed(step),
             onclick: () => (last ? finish() : move(index + 1)),
           }),

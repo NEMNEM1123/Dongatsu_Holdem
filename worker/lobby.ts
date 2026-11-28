@@ -1,5 +1,10 @@
 import { DurableObject } from "cloudflare:workers";
 import {
+  BLACKJACK_MOVES, blackjackPayout, canDouble, dealBlackjack, handValue, isBet, playBlackjack,
+  type BlackjackMove, type BlackjackState,
+} from "../shared/blackjack.ts";
+import { fullDeck, shuffle } from "../shared/cards.ts";
+import {
   DIFFICULTIES,
   FEEDBACK_CATEGORIES,
   type AdminFeedback,
@@ -7,23 +12,33 @@ import {
   type MyFeedback,
   type AdminOverview,
   type AdminUser,
+  type BlackjackRoomSummary,
+  type BlackjackView,
+  type GameTableMode,
   type Difficulty,
   type HandDetail,
   type Leaderboard,
   type MeInfo,
   type MyRecords,
+  type PlayGame,
+  type PlayStatsInfo,
+  type OneCardMode,
+  type OneCardRoomSummary,
   type RoomSummary,
   type SystemInfo,
   type TableMode,
 } from "../shared/protocol.ts";
 import {
-  ADMIN, AUTH, BLIND_LEVELS, BOT, BUYIN_MAX_BB, BUYIN_MIN_BB, CHIPS, CLIENT_VERSION, FEEDBACK, JOB, MAX_SEATS, MIN_CLIENT_VERSION, RECORDS, ROOM,
+  ADMIN, AUTH, BLACKJACK, BLACKJACK_TABLE, BLIND_LEVELS, BOT, BUYIN_MAX_BB, BUYIN_MIN_BB, CHIPS, CLIENT_VERSION, FEEDBACK, JOB, MAX_SEATS, MIN_CLIENT_VERSION, ONECARD, PLAY_STATS, RECORDS, ROOM,
   TIMING, buyinRange, isLevel,
 } from "../shared/rules.ts";
+import { BlackjackStore } from "./blackjack-store.ts";
 import { hashPassword, randomHex, safeEqual, sha256Hex } from "./crypto.ts";
 import { FeedbackStore, cleanText } from "./feedback.ts";
+import { OneCardStore } from "./onecard-store.ts";
 import { Records, dayOf, dayStart, nextMidnight } from "./records.ts";
 import type { HandReport, RoomOptions } from "./room.ts";
+import { PlayStats } from "./stats.ts";
 import type { SeatRequest } from "./table.ts";
 
 /** RPC로는 에러 종류가 전달되지 않아 결과 값으로 돌려준다 */
@@ -45,6 +60,28 @@ type UserRow = {
 
 type SeatRow = { seat_id: string; user_id: number; table_id: string; mode: TableMode; level: number; chips: number };
 
+type BlackjackRow = { game_id: string; version: number; state: string };
+
+/** 혼자 하기의 저장 형태. 플레이 시간을 세는 값이 덧붙는다 */
+type SoloState = BlackjackState & { lastAt?: number; playedMs?: number };
+
+/** 덱과 뒷면 카드를 뺀 화면용 값 */
+function blackjackView(id: string, version: number, state: BlackjackState, balance: number): BlackjackView {
+  const dealer = state.outcome === null ? state.dealer.slice(0, 1) : state.dealer;
+  return {
+    id,
+    version,
+    bet: state.bet,
+    player: state.player,
+    dealer,
+    playerTotal: handValue(state.player).total,
+    dealerTotal: handValue(dealer).total,
+    outcome: state.outcome,
+    payout: blackjackPayout(state),
+    canDouble: canDouble(state) && balance >= state.bet,
+  };
+}
+
 type RoomRow = { table_id: string; title: string; salt: string; pass_hash: string | null };
 
 export interface AuthUser {
@@ -57,6 +94,9 @@ export class Lobby extends DurableObject<Env> {
   private sql: SqlStorage;
   private records: Records;
   private feedback: FeedbackStore;
+  private oneCard: OneCardStore;
+  private bjTables: BlackjackStore;
+  private stats: PlayStats;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -124,6 +164,13 @@ export class Lobby extends DurableObject<Env> {
         user_id INTEGER PRIMARY KEY,
         started_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS blackjack_games (
+        user_id INTEGER PRIMARY KEY,
+        game_id TEXT NOT NULL,
+        version INTEGER NOT NULL,
+        bet INTEGER NOT NULL,
+        state TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS login_failures (
         nick_key TEXT PRIMARY KEY,
         count INTEGER NOT NULL,
@@ -135,7 +182,11 @@ export class Lobby extends DurableObject<Env> {
       this.sql.exec(`ALTER TABLE rooms ADD COLUMN turn_seconds INTEGER NOT NULL DEFAULT ${ROOM.turnSecondsDefault}`);
     }
     this.records = new Records(this.sql);
+    this.stats = new PlayStats(this.sql, Date.now());
     this.feedback = new FeedbackStore(this.sql);
+    const move = (userId: number, delta: number, reason: string, tableId: string) => this.moveChips(userId, delta, reason, tableId);
+    this.oneCard = new OneCardStore(this.sql, move);
+    this.bjTables = new BlackjackStore(this.sql, move);
   }
 
   private get maintenance(): boolean {
@@ -290,6 +341,8 @@ export class Lobby extends DurableObject<Env> {
       isAdmin: user.is_admin === 1,
       minClientVersion: MIN_CLIENT_VERSION,
       seat: seat ? { tableId: seat.table_id, mode: seat.mode, level: seat.level, chips: seat.chips } : null,
+      oneCard: this.oneCard.tableOf(userId),
+      blackjackTable: this.bjTables.tableOf(userId),
     };
   }
 
@@ -310,11 +363,18 @@ export class Lobby extends DurableObject<Env> {
 
   // ───────── 알바 ─────────
 
+  /** 칩이 걸린 게임에 앉아 있으면 어떤 게임인지. 한 번에 한 곳에만 앉는다 */
+  private playingElsewhere(userId: number): string | null {
+    if (this.seatOf(userId)) return "홀덤 테이블에 앉아 있습니다. 정리 중이면 잠시 후 다시 시도하세요";
+    if (this.oneCard.tableOf(userId)) return "참가 중인 원카드가 있습니다. 정리 중이면 잠시 후 다시 시도하세요";
+    if (this.bjTables.tableOf(userId)) return "앉아 있는 블랙잭 테이블이 있습니다. 정리 중이면 잠시 후 다시 시도하세요";
+    return null;
+  }
+
   private jobProblem(userId: number): string | null {
     const user = this.user(userId);
     if (!user || this.banOf(userId) !== null) return "정지된 계정입니다";
-    if (this.seatOf(userId)) return "테이블에 앉아 있는 동안에는 일할 수 없습니다";
-    return null;
+    return this.playingElsewhere(userId);
   }
 
   startJob(userId: number): Result<null> {
@@ -338,6 +398,359 @@ export class Lobby extends DurableObject<Env> {
     if (problem) return fail(409, problem);
     await this.leaderboardChanged();
     return ok({ amount: JOB.reward });
+  }
+
+  // ───────── 블랙잭 ─────────
+  // 잔고 확인부터 저장까지 await가 없어, 겹쳐 온 요청이 칩을 두 번 움직이지 못한다
+
+  private blackjackRow(userId: number): BlackjackRow | null {
+    return this.one<BlackjackRow>("SELECT game_id, version, state FROM blackjack_games WHERE user_id = ?", userId);
+  }
+
+  private blackjackProblem(userId: number): string | null {
+    const user = this.user(userId);
+    if (!user || this.banOf(userId) !== null) return "정지된 계정입니다";
+    if (this.maintenance && !user.is_admin) return "서버 점검 중입니다";
+    return this.playingElsewhere(userId);
+  }
+
+  /** 진행 중인 판. 끝난 판은 남기지 않는다 */
+  blackjack(userId: number): { game: BlackjackView | null } {
+    const row = this.blackjackRow(userId);
+    if (!row) return { game: null };
+    const state = JSON.parse(row.state) as BlackjackState;
+    return { game: blackjackView(row.game_id, row.version, state, this.user(userId)!.balance) };
+  }
+
+  /** 진행 중이면 저장하고, 끝났으면 지급하고 지운다. transaction 안에서 부른다 */
+  private storeBlackjack(userId: number, id: string, version: number, state: SoloState): void {
+    if (state.outcome === null) {
+      this.sql.exec(
+        "INSERT OR REPLACE INTO blackjack_games (user_id, game_id, version, bet, state) VALUES (?, ?, ?, ?, ?)",
+        userId, id, version, state.bet, JSON.stringify(state),
+      );
+      return;
+    }
+    this.sql.exec("DELETE FROM blackjack_games WHERE user_id = ?", userId);
+    // 행동한 횟수(version)가 턴 수. 받자마자 끝난 판은 0이다
+    this.stats.add("blackjack", state.playedMs ?? 0, version);
+    const payout = blackjackPayout(state);
+    if (payout > 0) this.moveChips(userId, payout, "blackjack-payout");
+  }
+
+  async startBlackjack(userId: number, bet: unknown): Promise<Result<BlackjackView>> {
+    if (!isBet(bet)) {
+      return fail(400, `베팅은 ${BLACKJACK.minBet}~${BLACKJACK.maxBet}칩, ${BLACKJACK.betStep}칩 단위입니다`);
+    }
+    const problem = this.blackjackProblem(userId);
+    if (problem) return fail(409, problem);
+    if (this.blackjackRow(userId)) return fail(409, "진행 중인 판이 있습니다");
+    if (this.user(userId)!.balance < bet) return fail(409, "잔고가 부족합니다");
+    const id = randomHex(12);
+    const state = dealBlackjack(bet, shuffle(fullDeck()));
+    this.ctx.storage.transactionSync(() => {
+      this.moveChips(userId, -bet, "blackjack-bet");
+      this.storeBlackjack(userId, id, 0, { ...state, lastAt: Date.now(), playedMs: 0 });
+    });
+    const view = blackjackView(id, 0, state, this.user(userId)!.balance);
+    await this.leaderboardChanged();
+    return ok(view);
+  }
+
+  async actBlackjack(userId: number, id: unknown, version: unknown, move: unknown): Promise<Result<BlackjackView>> {
+    if (!BLACKJACK_MOVES.includes(move as BlackjackMove)) return fail(400, "잘못된 행동입니다");
+    const problem = this.blackjackProblem(userId);
+    if (problem) return fail(409, problem);
+    const row = this.blackjackRow(userId);
+    if (!row || row.game_id !== id || row.version !== version) return fail(409, "이미 처리됐거나 끝난 판입니다");
+    const state = JSON.parse(row.state) as SoloState;
+    if (move === "double" && this.user(userId)!.balance < state.bet) return fail(409, "잔고가 부족합니다");
+    const next = playBlackjack(state, move as BlackjackMove);
+    if (!next) return fail(409, "지금은 할 수 없는 행동입니다");
+    this.ctx.storage.transactionSync(() => {
+      if (next.bet > state.bet) this.moveChips(userId, state.bet - next.bet, "blackjack-double");
+      const now = Date.now();
+      const waited = Math.min(PLAY_STATS.soloIdleCapMs, now - (state.lastAt ?? now));
+      this.storeBlackjack(userId, row.game_id, row.version + 1, { ...next, lastAt: now, playedMs: (state.playedMs ?? 0) + waited });
+    });
+    const view = blackjackView(row.game_id, row.version + 1, next, this.user(userId)!.balance);
+    await this.leaderboardChanged();
+    return ok(view);
+  }
+
+  // ───────── 블랙잭 테이블 ─────────
+
+  private bjStub(tableId: string) {
+    return this.env.BLACKJACK.get(this.env.BLACKJACK.idFromName(tableId));
+  }
+
+  blackjackRooms(): BlackjackRoomSummary[] {
+    return this.bjTables.rooms(ROOM.listLimit);
+  }
+
+  private isBuyin(value: unknown): value is number {
+    return (BLACKJACK_TABLE.buyins as readonly unknown[]).includes(value);
+  }
+
+  /** 착석 직전의 마지막 검사. 이 검사부터 칩을 옮길 때까지 await를 두지 않는다 */
+  private bjTableProblem(userId: number, buyin: number): string | null {
+    const user = this.user(userId);
+    if (!user || this.banOf(userId) !== null) return "정지된 계정입니다";
+    if (this.maintenance && !user.is_admin) return "서버 점검 중입니다";
+    const elsewhere = this.playingElsewhere(userId);
+    if (elsewhere) return elsewhere;
+    return user.balance < buyin ? "잔고가 부족합니다" : null;
+  }
+
+  private async openBlackjackTable(
+    userId: number,
+    options: { mode: GameTableMode; buyin: number; bots: number; title: string; salt: string; passHash: string | null },
+  ): Promise<Result<{ tableId: string }>> {
+    const problem = this.bjTableProblem(userId, options.buyin);
+    if (problem) return fail(409, problem);
+    const tableId = randomHex(12);
+    const entry = { userId, seatId: randomHex(12), name: this.user(userId)!.nickname, chips: options.buyin };
+    this.ctx.storage.transactionSync(() => {
+      this.bjTables.open(
+        { table_id: tableId, mode: options.mode, title: options.title, host: entry.name, salt: options.salt, pass_hash: options.passHash },
+        Date.now(),
+      );
+      this.bjTables.enter(entry.seatId, userId, tableId, options.buyin);
+    });
+    let created = false;
+    try {
+      created = await this.bjStub(tableId).create({
+        id: tableId, mode: options.mode, title: options.title, botCount: options.bots, entry,
+      });
+    } catch (error) {
+      console.error("블랙잭 테이블 생성 실패", error);
+    }
+    if (!created) {
+      await this.blackjackTableClosed(tableId);
+      return fail(500, "방을 만들지 못했습니다");
+    }
+    await this.leaderboardChanged();
+    return ok({ tableId });
+  }
+
+  async startBlackjackAi(userId: number, options: { bots?: unknown; buyin?: unknown }): Promise<Result<{ tableId: string }>> {
+    const { bots, buyin } = options;
+    if (!this.isBuyin(buyin)) return fail(400, "가지고 앉을 칩이 잘못됐습니다");
+    if (!Number.isInteger(bots) || (bots as number) < 1 || (bots as number) > BLACKJACK_TABLE.maxBots) {
+      return fail(400, `AI는 1~${BLACKJACK_TABLE.maxBots}명입니다`);
+    }
+    return this.openBlackjackTable(userId, { mode: "ai", buyin, bots: bots as number, title: "AI 모드", salt: "", passHash: null });
+  }
+
+  async createBlackjackRoom(
+    userId: number,
+    options: { title?: unknown; password?: unknown; buyin?: unknown },
+  ): Promise<Result<{ tableId: string }>> {
+    const { buyin } = options;
+    if (!this.isBuyin(buyin)) return fail(400, "가지고 앉을 칩이 잘못됐습니다");
+    const settings = await this.newRoomSettings(userId, options.title, options.password);
+    if (!settings.ok) return settings;
+    return this.openBlackjackTable(userId, { mode: "room", buyin, bots: 0, ...settings.value });
+  }
+
+  async joinBlackjackRoom(
+    userId: number,
+    options: { tableId?: unknown; password?: unknown; buyin?: unknown },
+  ): Promise<Result<{ tableId: string }>> {
+    const { tableId, buyin } = options;
+    const room = typeof tableId === "string" ? this.bjTables.table(tableId) : null;
+    if (!room || room.mode !== "room") return this.roomGone();
+    if (this.bjTables.tableOf(userId) === room.table_id) return ok({ tableId: room.table_id });
+    if (!this.isBuyin(buyin)) return fail(400, "가지고 앉을 칩이 잘못됐습니다");
+    const denied = await this.checkRoomPassword(userId, room, options.password, () => this.bjTables.table(room.table_id) !== null);
+    if (denied) return denied;
+    const problem = this.bjTableProblem(userId, buyin);
+    if (problem) return fail(409, problem);
+    const entry = { userId, seatId: randomHex(12), name: this.user(userId)!.nickname, chips: buyin };
+    this.ctx.storage.transactionSync(() => this.bjTables.enter(entry.seatId, userId, room.table_id, buyin));
+    let joined = false;
+    try {
+      joined = await this.bjStub(room.table_id).join(entry);
+    } catch (error) {
+      console.error("블랙잭 착석 실패", error);
+    }
+    if (!joined) {
+      await this.blackjackCashOut(entry.seatId, entry.chips);
+      return fail(409, "방이 가득 찼거나 닫히는 중입니다");
+    }
+    await this.leaderboardChanged();
+    return ok({ tableId: room.table_id });
+  }
+
+  // 아래 넷은 블랙잭 테이블이 부른다. 같은 통지가 두 번 와도 칩은 한 번만 움직인다
+
+  async blackjackCashOut(seatId: string, chips: number): Promise<void> {
+    if (this.ctx.storage.transactionSync(() => this.bjTables.cashOut(seatId, chips))) await this.leaderboardChanged();
+  }
+
+  async blackjackStacks(stacks: { seatId: string; chips: number }[]): Promise<void> {
+    this.ctx.storage.transactionSync(() => this.bjTables.stacks(stacks));
+    await this.leaderboardChanged();
+  }
+
+  async blackjackTableClosed(tableId: string): Promise<void> {
+    this.ctx.storage.transactionSync(() => this.bjTables.closed(tableId));
+    await this.leaderboardChanged();
+  }
+
+  blackjackTableUpdated(tableId: string, host: string, players: number): void {
+    this.bjTables.updated(tableId, host, players);
+  }
+
+  // ───────── 원카드 ─────────
+
+  /** 원카드·블랙잭 방의 제목과 비밀번호 */
+  private async newRoomSettings(
+    userId: number,
+    givenTitle: unknown,
+    givenPassword: unknown,
+  ): Promise<Result<{ title: string; salt: string; passHash: string | null }>> {
+    const raw = typeof givenTitle === "string" ? givenTitle : "";
+    const title = raw.replace(/[\p{C}\s]+/gu, " ").trim() || `${this.user(userId)!.nickname}의 방`;
+    if (title.length > ROOM.titleMax) return fail(400, `방 제목은 ${ROOM.titleMax}자까지입니다`);
+    const password = typeof givenPassword === "string" ? givenPassword : "";
+    if (password && (password.length < ROOM.passwordMin || password.length > ROOM.passwordMax)) {
+      return fail(400, `방 비밀번호는 ${ROOM.passwordMin}~${ROOM.passwordMax}자입니다 (비우면 공개 방)`);
+    }
+    const salt = randomHex(16);
+    return ok({ title, salt, passHash: password ? await sha256Hex(`${salt}:${password}`) : null });
+  }
+
+  private oneCardStub(tableId: string) {
+    return this.env.ONECARD.get(this.env.ONECARD.idFromName(tableId));
+  }
+
+  oneCardRooms(): OneCardRoomSummary[] {
+    return this.oneCard.rooms(ROOM.listLimit);
+  }
+
+  /** 참가 직전의 마지막 검사. 이 검사부터 칩을 맡길 때까지 await를 두지 않는다 */
+  private oneCardProblem(userId: number, stake: number): string | null {
+    const user = this.user(userId);
+    if (!user || this.banOf(userId) !== null) return "정지된 계정입니다";
+    if (this.maintenance && !user.is_admin) return "서버 점검 중입니다";
+    const elsewhere = this.playingElsewhere(userId);
+    if (elsewhere) return elsewhere;
+    if (user.balance < stake) return "잔고가 부족합니다";
+    return null;
+  }
+
+  private async openOneCard(
+    userId: number,
+    options: { mode: OneCardMode; stake: number; bots: number; title: string; salt: string; passHash: string | null },
+  ): Promise<Result<{ tableId: string }>> {
+    const problem = this.oneCardProblem(userId, options.stake);
+    if (problem) return fail(409, problem);
+    const tableId = randomHex(12);
+    const entry = { userId, seatId: randomHex(12), name: this.user(userId)!.nickname };
+    this.ctx.storage.transactionSync(() => {
+      this.oneCard.open(
+        {
+          table_id: tableId, mode: options.mode, title: options.title, host: entry.name, stake: options.stake,
+          bots: options.bots, salt: options.salt, pass_hash: options.passHash,
+        },
+        Date.now(),
+      );
+      this.oneCard.enter(entry.seatId, userId, tableId);
+    });
+    let created = false;
+    try {
+      created = await this.oneCardStub(tableId).create({
+        id: tableId, mode: options.mode, stake: options.stake, title: options.title, hostUserId: userId, botCount: options.bots, entry,
+      });
+    } catch (error) {
+      console.error("원카드 방 생성 실패", error);
+    }
+    if (!created) {
+      await this.oneCardAborted(tableId);
+      return fail(500, "방을 만들지 못했습니다");
+    }
+    await this.leaderboardChanged();
+    return ok({ tableId });
+  }
+
+  async startOneCardAi(userId: number, options: { stake?: unknown; bots?: unknown }): Promise<Result<{ tableId: string }>> {
+    const { stake, bots } = options;
+    if (!(ONECARD.stakes as readonly unknown[]).includes(stake)) return fail(400, "참가 칩이 잘못됐습니다");
+    if (!Number.isInteger(bots) || (bots as number) < 1 || (bots as number) >= ONECARD.maxPlayers) {
+      return fail(400, `AI는 1~${ONECARD.maxPlayers - 1}명입니다`);
+    }
+    return this.openOneCard(userId, {
+      mode: "ai", stake: stake as number, bots: bots as number, title: "AI전", salt: "", passHash: null,
+    });
+  }
+
+  async createOneCardRoom(
+    userId: number,
+    options: { title?: unknown; password?: unknown; stake?: unknown },
+  ): Promise<Result<{ tableId: string }>> {
+    const { stake } = options;
+    if (!(ONECARD.stakes as readonly unknown[]).includes(stake)) return fail(400, "참가 칩이 잘못됐습니다");
+    const settings = await this.newRoomSettings(userId, options.title, options.password);
+    if (!settings.ok) return settings;
+    return this.openOneCard(userId, { mode: "room", stake: stake as number, bots: 0, ...settings.value });
+  }
+
+  async joinOneCardRoom(userId: number, options: { tableId?: unknown; password?: unknown }): Promise<Result<{ tableId: string }>> {
+    const { tableId } = options;
+    const room = typeof tableId === "string" ? this.oneCard.game(tableId) : null;
+    if (!room || room.mode !== "room") return this.roomGone();
+    if (this.oneCard.tableOf(userId) === room.table_id) return ok({ tableId: room.table_id });
+    const denied = await this.checkRoomPassword(userId, room, options.password, () => this.oneCard.game(room.table_id) !== null);
+    if (denied) return denied;
+    if (this.oneCard.game(room.table_id)?.started !== 0) return fail(409, "이미 시작한 방입니다");
+    const problem = this.oneCardProblem(userId, room.stake);
+    if (problem) return fail(409, problem);
+    const entry = { userId, seatId: randomHex(12), name: this.user(userId)!.nickname };
+    this.ctx.storage.transactionSync(() => this.oneCard.enter(entry.seatId, userId, room.table_id));
+    let joined = false;
+    try {
+      joined = await this.oneCardStub(room.table_id).join(entry);
+    } catch (error) {
+      console.error("원카드 참가 실패", error);
+    }
+    if (!joined) {
+      await this.oneCardLeft(entry.seatId, true);
+      return fail(409, "방이 가득 찼거나 이미 시작했습니다");
+    }
+    await this.leaderboardChanged();
+    return ok({ tableId: room.table_id });
+  }
+
+  // 아래 넷은 원카드 방이 부른다. 같은 통지가 두 번 와도 칩은 한 번만 움직인다
+
+  async oneCardLeft(seatId: string, refund: boolean): Promise<void> {
+    if (this.ctx.storage.transactionSync(() => this.oneCard.left(seatId, refund))) await this.leaderboardChanged();
+  }
+
+  async oneCardFinished(tableId: string, winnerSeatId: string | null): Promise<void> {
+    this.ctx.storage.transactionSync(() => this.oneCard.finished(tableId, winnerSeatId));
+    await this.leaderboardChanged();
+  }
+
+  async oneCardAborted(tableId: string): Promise<void> {
+    this.ctx.storage.transactionSync(() => this.oneCard.aborted(tableId));
+    await this.leaderboardChanged();
+  }
+
+  oneCardUpdated(tableId: string, host: string, started: boolean, players: number): void {
+    this.oneCard.updated(tableId, host, started, players);
+  }
+
+  // ───────── 플레이 통계 ─────────
+
+  playStats(): PlayStatsInfo {
+    return this.stats.summary();
+  }
+
+  /** 원카드·블랙잭 테이블이 부른다 */
+  reportPlay(key: string, game: PlayGame, ms: number, turns: number): void {
+    this.ctx.storage.transactionSync(() => this.stats.addOnce(key, game, ms, turns, Date.now()));
   }
 
   // ───────── 기록·리더보드 ─────────
@@ -365,6 +778,7 @@ export class Lobby extends DurableObject<Env> {
     const now = Date.now();
     this.records.countRequests(0, 1);
     this.records.prune(now);
+    this.stats.prune(now - RECORDS.keepHandsMs);
     this.records.computeLeaderboard(now);
     // 변화가 없으면 날짜가 바뀔 때(오늘·이번 주 순위 초기화)만 깨어난다
     await this.ctx.storage.setAlarm(nextMidnight(now) + 1_000);
@@ -519,6 +933,10 @@ export class Lobby extends DurableObject<Env> {
     const seat = this.seatOf(userId);
     // 테이블에 상태가 없으면(비정상) 기록된 칩을 돌려주고 정리한다
     if (seat && !(await this.table(seat.table_id).kick(userId))) await this.cashOut(seat.seat_id, seat.chips);
+    const oneCardId = this.oneCard.tableOf(userId);
+    if (oneCardId && !(await this.oneCardStub(oneCardId).kick(userId))) await this.oneCardAborted(oneCardId);
+    const bjId = this.bjTables.tableOf(userId);
+    if (bjId && !(await this.bjStub(bjId).kick(userId))) await this.blackjackTableClosed(bjId);
     // 어느 방을 관전 중인지는 따로 적지 않으므로 모든 방에 알린다
     for (const t of this.allTables()) {
       if (t.mode !== "ai") await this.table(t.table_id).dropWatcher(userId, "banned");
@@ -560,7 +978,7 @@ export class Lobby extends DurableObject<Env> {
     this.ctx.storage.transactionSync(() => {
       this.records.deleteUser(user.id, user.nickname);
       // 착석 기록을 지우면 나중에 도착하는 칩 반환은 아무 일도 하지 않는다
-      for (const table of ["seats", "sessions", "ledger", "bans", "feedback", "job_shifts"]) {
+      for (const table of ["seats", "sessions", "ledger", "bans", "feedback", "job_shifts", "blackjack_games", "onecard_seats", "bj_seats"]) {
         this.sql.exec(`DELETE FROM ${table} WHERE user_id = ?`, user.id);
       }
       for (const key of [user.nickname.toLowerCase(), `#admin:${user.id}`, `#room:${user.id}`]) {
@@ -607,6 +1025,13 @@ export class Lobby extends DurableObject<Env> {
           ],
         },
         {
+          title: "플레이 통계 (사람 기준)",
+          rows: this.stats.summary().games.map((g): [string, string] => [
+            { holdem: "홀덤", blackjack: "블랙잭", onecard: "원카드" }[g.game],
+            `${(g.ms / 3_600_000).toFixed(1)}시간 / ${num(g.turns)}턴`,
+          ]),
+        },
+        {
           title: "게임 규칙",
           rows: [
             ["블라인드", BLIND_LEVELS.map((l) => `${l.sb}/${l.bb}`).join(", ")],
@@ -626,6 +1051,8 @@ export class Lobby extends DurableObject<Env> {
           title: "칩·계정",
           rows: [
             ["시작 칩 / 출석 칩", `${num(CHIPS.start)} / ${num(CHIPS.daily)}`],
+            ["원카드", `참가 ${ONECARD.stakes.map(num).join("/")}, ${ONECARD.minPlayers}~${ONECARD.maxPlayers}명`],
+            ["블랙잭", `베팅 ${num(BLACKJACK.minBet)}~${num(BLACKJACK.maxBet)}, 블랙잭 3:2, 딜러는 ${BLACKJACK.dealerStandsOn}부터 멈춤`],
             ["알바", `청소 1번에 ${num(JOB.reward)} (횟수 제한 없음, 최소 ${sec(JOB.minMs)})`],
             ["로그인 유지", `${AUTH.sessionMs / 86_400_000}일`],
             ["로그인 잠금", `${AUTH.loginMaxFailures}회 실패 시 ${AUTH.loginLockMs / 60_000}분`],
@@ -656,6 +1083,14 @@ export class Lobby extends DurableObject<Env> {
     this.records.set("maintenance", on ? "1" : "0");
     if (on) {
       for (const t of this.allTables()) await this.shutTable(t.table_id, "maintenance", false);
+      // 원카드는 판이 짧아 바로 닫고 맡긴 칩을 돌려준다
+      for (const id of this.oneCard.allIds()) {
+        if (!(await this.oneCardStub(id).close("maintenance"))) await this.oneCardAborted(id);
+      }
+      // 블랙잭 테이블도 끝나지 않은 판의 칩까지 돌려주고 닫는다
+      for (const id of this.bjTables.allIds()) {
+        if (!(await this.bjStub(id).close("maintenance"))) await this.blackjackTableClosed(id);
+      }
     }
     return ok(null);
   }
@@ -678,7 +1113,8 @@ export class Lobby extends DurableObject<Env> {
     if (!Number.isInteger(buyin) || buyin < range.min || buyin > range.max) {
       return `바이인은 ${range.min}~${range.max} 사이여야 합니다`;
     }
-    if (this.seatOf(userId)) return "이미 앉아 있는 테이블이 있습니다. 정리 중이면 잠시 후 다시 시도하세요";
+    const elsewhere = this.playingElsewhere(userId);
+    if (elsewhere) return elsewhere;
     if (this.user(userId)!.balance < buyin) return "잔고가 부족합니다";
     return null;
   }
@@ -738,6 +1174,7 @@ export class Lobby extends DurableObject<Env> {
       : received;
     const added = this.ctx.storage.transactionSync(() => {
       if (!this.records.addHand(report)) return false;
+      if (received.play) this.stats.add("holdem", received.play.ms, received.play.turns);
       for (const player of report.players) {
         this.sql.exec("UPDATE seats SET chips = ? WHERE seat_id = ?", player.stack, player.seatId);
       }
@@ -877,14 +1314,19 @@ export class Lobby extends DurableObject<Env> {
   }
 
   /** 들어가도 되면 null. 해시를 계산한 뒤에도 방이 남아 있는지 확인한다 */
-  private async checkRoomPassword(userId: number, room: RoomRow, given: unknown) {
+  private async checkRoomPassword(
+    userId: number,
+    room: Pick<RoomRow, "table_id" | "salt" | "pass_hash">,
+    given: unknown,
+    stillOpen: () => boolean = () => !!this.findRoom(room.table_id),
+  ) {
     if (room.pass_hash === null) return null;
     const lockKey = `#room:${userId}`;
     if (!this.countAttempt(lockKey)) return fail(429, "비밀번호 시도가 너무 많습니다. 잠시 후 다시 시도하세요");
     const password = typeof given === "string" ? given.slice(0, ROOM.passwordMax + 1) : "";
     if (!safeEqual(await sha256Hex(`${room.salt}:${password}`), room.pass_hash)) return fail(403, "방 비밀번호가 맞지 않습니다");
     this.sql.exec("DELETE FROM login_failures WHERE nick_key = ?", lockKey);
-    return this.findRoom(room.table_id) ? null : this.roomGone();
+    return stillOpen() ? null : this.roomGone();
   }
 
   /** 관전은 모두의 패를 보므로, 어느 테이블이든 앉아 있는 동안에는 허락하지 않는다 */

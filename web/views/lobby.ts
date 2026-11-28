@@ -1,33 +1,33 @@
-import type { Difficulty, Leaderboard, MeInfo, TableMode } from "../../shared/protocol.ts";
+/**
+ * 로비. 첫 화면은 게임 고르기, 그다음은 방식 고르기, 그다음은 그 일 하나만 하는 화면이다.
+ *   #/                       게임 고르기
+ *   #/game/<게임>            방식 고르기
+ *   #/game/<게임>/<화면>     AI 설정, 방 목록, 방 만들기 등
+ */
+import type { Difficulty, MeInfo } from "../../shared/protocol.ts";
 import { BLIND_LEVELS, BOT, CHIPS, JOB, buyinRange } from "../../shared/rules.ts";
 import { api } from "../api.ts";
 import { checkVersion, go, type View } from "../app.ts";
-import { deckToggle } from "../cards.ts";
 import { chips, h, toast } from "../dom.ts";
-import { rankList } from "./records.ts";
-import { settingsButton } from "../settings.ts";
+import { oneCardRules } from "../onecard-ui.ts";
+import { openSettings } from "../settings.ts";
+import { createBlackjackLobby } from "./blackjack-lobby.ts";
 import { createJobPanel } from "./job.ts";
+import { createOneCardPanel } from "./onecard-lobby.ts";
 import { createRoomPanel } from "./rooms.ts";
-import { TUTORIAL_DONE_KEY } from "./tutorial.ts";
 
 const PREFS_KEY = "lobbyPrefs";
 
-type LobbyTab = TableMode | "job";
-
 interface Prefs {
-  mode: LobbyTab;
   level: number;
   bots: number;
   difficulty: Difficulty;
 }
 
 const loadPrefs = (): Prefs => {
-  const defaults: Prefs = { mode: "ai", level: 0, bots: 3, difficulty: "normal" };
+  const defaults: Prefs = { level: 0, bots: 3, difficulty: "normal" };
   try {
-    const prefs = { ...defaults, ...(JSON.parse(localStorage.getItem(PREFS_KEY) ?? "{}") as Partial<Prefs>) };
-    // 예전에 저장한 "빠른 매칭"은 방으로 바꾼다
-    if (prefs.mode !== "ai" && prefs.mode !== "job") prefs.mode = "room";
-    return prefs;
+    return { ...defaults, ...(JSON.parse(localStorage.getItem(PREFS_KEY) ?? "{}") as Partial<Prefs>) };
   } catch {
     return defaults;
   }
@@ -98,43 +98,100 @@ export function segmented<T extends string | number>(
   );
 }
 
-/** 화면의 큰 구역을 나누는 탭 */
-export function tabBar<T extends string>(
-  label: string,
-  options: { value: T; text: string; hint?: string }[],
-  current: T,
-  onPick: (value: T) => void,
-  variant: "main" | "sub" = "main",
-): HTMLElement {
-  return h(
-    "div",
-    { class: `tabs ${variant}`, role: "tablist", "aria-label": label },
-    options.map((o) =>
-      h(
-        "button",
-        {
-          type: "button",
-          role: "tab",
-          class: o.value === current ? "selected" : "",
-          "aria-selected": String(o.value === current),
-          onclick: () => o.value !== current && onPick(o.value),
-        },
-        h("span", { text: o.text }),
-        o.hint ? h("small", { text: o.hint }) : null,
-      ),
-    ),
-  );
+export const blindText = (level: number): string => {
+  const { sb, bb } = BLIND_LEVELS[level]!;
+  return `${sb}/${bb}`;
+};
+
+// ───────── 메뉴 구성 ─────────
+
+type Game = "holdem" | "blackjack" | "onecard" | "job";
+
+const GAMES: { id: Game; name: string; text: string }[] = [
+  { id: "holdem", name: "텍사스 홀덤", text: "AI와 또는 친구와" },
+  { id: "blackjack", name: "블랙잭", text: "딜러를 이겨라" },
+  { id: "onecard", name: "원카드", text: "먼저 다 내면 승리" },
+  { id: "job", name: "청소 알바", text: `1번에 ${chips(JOB.reward)}칩` },
+];
+
+interface Choice {
+  screen: string;
+  icon: "ai" | "list" | "create" | "solo" | "learn";
+  name: string;
+  text: string;
+  /** 게임이 아닌 설명 화면. 작게 보여준다 */
+  minor?: boolean;
+  /** 기본 경로(#/game/게임/화면)가 아닐 때 */
+  path?: string;
 }
 
-export const lobbyView: View = async (root) => {
+const ROOMS: Choice[] = [
+  { screen: "rooms", icon: "list", name: "방 목록", text: "열린 방에 들어갑니다" },
+  { screen: "create", icon: "create", name: "방 만들기", text: "새 방을 열고 친구를 부릅니다" },
+];
+
+const CHOICES: Record<Exclude<Game, "job">, Choice[]> = {
+  holdem: [
+    { screen: "ai", icon: "ai", name: "AI와 대전", text: "혼자서 바로 시작합니다" },
+    ...ROOMS,
+    { screen: "tutorial", icon: "learn", name: "튜토리얼", text: "홀덤을 처음 배운다면", minor: true, path: "/tutorial" },
+  ],
+  blackjack: [
+    { screen: "solo", icon: "solo", name: "혼자 하기", text: "딜러와 1:1, 한 판씩" },
+    { screen: "ai", icon: "ai", name: "AI와 함께", text: "AI와 같은 테이블에 앉습니다" },
+    ...ROOMS,
+    { screen: "tutorial", icon: "learn", name: "튜토리얼", text: "블랙잭을 처음 배운다면", minor: true, path: "/tutorial/blackjack" },
+  ],
+  onecard: [
+    { screen: "ai", icon: "ai", name: "AI와 대전", text: "혼자서 바로 시작합니다" },
+    ...ROOMS,
+    { screen: "rules", icon: "learn", name: "게임 규칙", text: "공격, 특수 카드, 원카드 외치기", minor: true },
+  ],
+};
+
+const isGame = (value: string): value is Game => GAMES.some((g) => g.id === value);
+
+/** 칩이 걸린 게임에 앉아 있으면 돌아갈 곳 */
+function resumeTarget(me: MeInfo): { title: string; text: string; path: string } | null {
+  if (me.seat) {
+    return {
+      title: "진행 중인 홀덤 테이블이 있습니다",
+      text: `${me.seat.mode === "ai" ? "AI 대전" : "방"} · ${blindText(me.seat.level)}`,
+      path: `/table/${me.seat.tableId}`,
+    };
+  }
+  if (me.oneCard) return { title: "참가 중인 원카드가 있습니다", text: "방금 나왔다면 잠시 후 자동으로 정리됩니다.", path: `/onecard/${me.oneCard}` };
+  if (me.blackjackTable) {
+    return {
+      title: "앉아 있는 블랙잭 테이블이 있습니다",
+      text: "방금 나왔다면 이번 판이 끝난 뒤 남은 칩이 잔고로 돌아옵니다.",
+      path: `/bjtable/${me.blackjackTable}`,
+    };
+  }
+  return null;
+}
+
+export const lobbyView: View = async (root, param) => {
+  const [gameId = "", screen = ""] = param.split("/");
+  const game = isGame(gameId) ? gameId : null;
+  // 없는 화면 주소는 한 단계 위로 본다
+  const current = game && game !== "job" ? (CHOICES[game].find((c) => c.screen === screen && !c.path) ?? null) : null;
+
   let me = await api<MeInfo>("me");
   checkVersion(me.minClientVersion);
-  let board: Leaderboard | null = null;
+  let disposed = false;
+  const prefs = loadPrefs();
+  let buyin = 0;
 
   const refreshMe = async () => {
     me = await api<MeInfo>("me");
     render();
   };
+  const context = { me: () => me, rerender: () => render() };
+  const rooms = createRoomPanel(context);
+  const oneCard = createOneCardPanel(context);
+  const blackjack = createBlackjackLobby({ ...context, changed: refreshMe });
+  const job = createJobPanel({ paid: refreshMe });
 
   const claimDaily = async () => {
     try {
@@ -145,88 +202,134 @@ export const lobbyView: View = async (root) => {
       toast((error as Error).message);
     }
   };
-  const prefs = loadPrefs();
-  let buyin = 0;
-  let disposed = false;
-  const rooms = createRoomPanel({ me: () => me, rerender: () => render() });
-  const job = createJobPanel({ paid: () => refreshMe() });
 
-  const startAi = async () => {
-    try {
-      const { tableId } = await api<{ tableId: string }>("table/ai", {
-        level: prefs.level,
-        bots: prefs.bots,
-        difficulty: prefs.difficulty,
-        buyin,
-      });
-      go(`/table/${tableId}`);
-    } catch (error) {
-      toast((error as Error).message);
-    }
+  const logout = async () => {
+    await api("logout", {});
+    go("/login");
   };
 
-  const playPanel = (): HTMLElement => {
+  const notice = (title: string, text: string, button: string, onClick: () => void) =>
+    h(
+      "section",
+      { class: "panel stack resume" },
+      h("h2", { text: title }),
+      h("p", { class: "muted", text }),
+      h("button", { type: "button", class: "primary big", text: button, onclick: onClick }),
+    );
+
+  const resumeBanner = (): HTMLElement | null => {
+    const target = resumeTarget(me);
+    if (!target) return null;
+    // 방금 나온 홀덤 테이블은 정리될 때까지 돌아가기를 권하지 않는다
     if (me.seat && sessionStorage.getItem("leftTable") === me.seat.tableId) {
       return h(
         "section",
-        { class: "panel stack" },
+        { class: "panel stack resume" },
         h("h2", { text: "나온 테이블을 정리하는 중입니다" }),
         h("p", { class: "muted", text: "콜을 기다리는 베팅이 있어, 이번 핸드가 끝나면 남은 칩이 잔고로 돌아옵니다." }),
       );
     }
-    if (me.seat) {
-      const seat = me.seat;
-      return h(
-        "section",
-        { class: "panel stack" },
-        h("h2", { text: "진행 중인 테이블이 있습니다" }),
-        h("p", { class: "muted", text: `${seat.mode === "ai" ? "AI 대전" : "방"} · ${blindText(seat.level)}` }),
-        h("button", { class: "primary", text: "테이블로 돌아가기", onclick: () => go(`/table/${seat.tableId}`) }),
-      );
-    }
-    if (me.maintenance && !me.isAdmin) {
-      return h(
-        "section",
-        { class: "panel stack" },
-        h("h2", { text: "서버 점검 중입니다" }),
-        h("p", { class: "muted", text: "점검이 끝난 뒤에 새 게임을 시작할 수 있습니다." }),
-        h("button", { text: "다시 확인", onclick: () => void refreshMe() }),
-      );
-    }
+    return notice(target.title, target.text, "돌아가기", () => go(target.path));
+  };
+
+  // ───────── 첫 화면 ─────────
+
+  const home = (): (HTMLElement | null | false)[] => [
+    h(
+      "header",
+      { class: "topbar home-bar" },
+      h("h1", { class: "logo", text: "돈까스 홀덤" }),
+      h(
+        "nav",
+        {},
+        h("button", { type: "button", class: "tool", text: "🏆", "aria-label": "순위와 기록", onclick: () => go("/records") }),
+        h("button", {
+          type: "button",
+          class: "tool settings-button",
+          text: "⚙",
+          "aria-label": "설정과 계정",
+          onclick: () => openSettings({ isAdmin: me.isAdmin, onLogout: () => void logout() }),
+        }),
+      ),
+    ),
+    h(
+      "div",
+      { class: "wallet" },
+      h("div", {}, h("span", { class: "muted small", text: me.nickname }), h("strong", { class: "num huge", text: chips(me.balance) })),
+      me.dailyAvailable && h("button", { type: "button", class: "primary", text: `출석 +${chips(CHIPS.daily)}`, onclick: () => void claimDaily() }),
+    ),
+    me.maintenance && h("p", { class: "muted small center-text", text: me.isAdmin ? "점검 모드입니다. 관리자만 게임을 시작할 수 있습니다." : "서버 점검 중입니다." }),
+    resumeBanner(),
+    me.balance < CHIPS.brokeBelow &&
+      !resumeTarget(me) &&
+      h("p", { class: "callout", text: `칩이 부족합니다. 청소 알바로 ${chips(JOB.reward)}칩을 벌 수 있어요.` }),
+    h(
+      "nav",
+      { class: "game-grid", "aria-label": "게임 선택" },
+      GAMES.map((g) =>
+        h(
+          "button",
+          { type: "button", class: "game-card", onclick: () => go(`/game/${g.id}`) },
+          h("img", { src: `/art/cover-${g.id}.webp`, alt: "", width: 960, height: 540 }),
+          h("span", { class: "game-name", text: g.name }),
+          h("small", { text: g.text }),
+        ),
+      ),
+    ),
+  ];
+
+  // ───────── 하위 화면 ─────────
+
+  const subHeader = (title: string, back: string) =>
+    h(
+      "header",
+      { class: "topbar sub-bar" },
+      h("button", { type: "button", class: "back", text: "←", "aria-label": "뒤로", onclick: () => go(back) }),
+      h("h1", { text: title }),
+      h("span", { class: "balance-pill num", "aria-label": `보유 칩 ${chips(me.balance)}` }, chips(me.balance)),
+    );
+
+  const menu = (id: Exclude<Game, "job">): (HTMLElement | null)[] => [
+    h("img", { class: "game-hero", src: `/art/cover-${id}.webp`, alt: "", width: 960, height: 540 }),
+    resumeBanner(),
+    h(
+      "nav",
+      { class: "mode-list", "aria-label": "방식 선택" },
+      CHOICES[id].map((c) =>
+        h(
+          "button",
+          { type: "button", class: `mode-card ${c.minor ? "minor" : ""}`, onclick: () => go(c.path ?? `/game/${id}/${c.screen}`) },
+          h("img", { src: `/art/icon-${c.icon}.webp`, alt: "", width: 192, height: 192 }),
+          h("span", {}, h("strong", { text: c.name }), h("small", { text: c.text })),
+          h("i", { "aria-hidden": "true", text: "›" }),
+        ),
+      ),
+    ),
+  ];
+
+  const holdemAi = (): HTMLElement => {
     const set = <K extends keyof Prefs>(key: K, value: Prefs[K]) => {
       prefs[key] = value;
       localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
       if (key === "level") buyin = 0;
-      if (key === "mode" && value === "room") void rooms.refresh();
       render();
     };
-    const tabs = tabBar<LobbyTab>(
-      "게임 메뉴",
-      [
-        { value: "ai", text: "🤖 AI 대전", hint: "혼자 바로 시작" },
-        { value: "room", text: "👥 방 게임", hint: "함께하기·관전" },
-        { value: "job", text: "🧹 알바", hint: "청소하고 칩 벌기" },
-      ],
-      prefs.mode,
-      (v) => set("mode", v),
-    );
-    const broke =
-      me.balance < CHIPS.brokeBelow && prefs.mode !== "job"
-        ? h(
-            "div",
-            { class: "callout" },
-            h("span", { text: `칩이 부족합니다. 청소 알바로 ${chips(JOB.reward)}칩을 벌 수 있어요.` }),
-            h("button", { type: "button", class: "primary", text: "알바하러 가기", onclick: () => set("mode", "job") }),
-          )
-        : null;
-    const withTabs = (content: HTMLElement) => h("div", { class: "play" }, broke, tabs, content);
-    if (prefs.mode === "room") return withTabs(rooms.render());
-    if (prefs.mode === "job") return withTabs(job.render());
-
+    const start = async () => {
+      try {
+        const { tableId } = await api<{ tableId: string }>("table/ai", {
+          level: prefs.level,
+          bots: prefs.bots,
+          difficulty: prefs.difficulty,
+          buyin,
+        });
+        go(`/table/${tableId}`);
+      } catch (error) {
+        toast((error as Error).message);
+      }
+    };
     const field = buyinField(prefs.level, me.balance, buyin, (v) => (buyin = v));
     if (field.value !== null) buyin = field.value;
-
-    return withTabs(h(
+    return h(
       "section",
       { class: "panel stack" },
       segmented(
@@ -248,94 +351,59 @@ export const lobbyView: View = async (root) => {
         (v) => set("difficulty", v),
       ),
       field.element,
-      h("button", { class: "primary big", text: "게임 시작", disabled: field.value === null, onclick: () => void startAi() }),
-    ));
+      h("button", { type: "button", class: "primary big", text: "게임 시작", disabled: field.value === null, onclick: () => void start() }),
+    );
   };
 
-  const tutorialCard = (): HTMLElement | null => {
-    if (localStorage.getItem(TUTORIAL_DONE_KEY) === "1") return null;
-    return h(
-      "div",
-      { class: "callout" },
-      h("span", { text: "홀덤이 처음이신가요? 연습 한 판으로 배워 보세요." }),
-      h("button", { type: "button", class: "primary", text: "튜토리얼 시작", onclick: () => go("/tutorial") }),
-      h("button", {
-        type: "button",
-        class: "ghost",
-        text: "닫기",
-        onclick: () => {
-          localStorage.setItem(TUTORIAL_DONE_KEY, "1");
-          render();
-        },
-      }),
-    );
+  /** 게임을 시작하거나 참가하는 화면. 앉아 있는 곳이 있거나 점검 중이면 안내만 보여준다 */
+  const playScreen = (build: () => HTMLElement): HTMLElement => {
+    const busy = resumeBanner();
+    if (busy) return busy;
+    if (me.maintenance && !me.isAdmin) {
+      return notice("서버 점검 중입니다", "점검이 끝난 뒤에 새 게임을 시작할 수 있습니다.", "다시 확인", () => void refreshMe());
+    }
+    return build();
+  };
+
+  const content = (): (HTMLElement | null | false)[] => {
+    if (!game) return home();
+    if (game === "job") return [subHeader("청소 알바", "/"), playScreen(job.render)];
+    const name = GAMES.find((g) => g.id === game)!.name;
+    if (!current) return [subHeader(name, "/"), ...menu(game)];
+    const header = subHeader(`${name} · ${current.name}`, `/game/${game}`);
+    if (current.screen === "rules") {
+      const rules = oneCardRules();
+      rules.open = true;
+      return [header, rules];
+    }
+    const build = (): HTMLElement => {
+      if (game === "blackjack") return blackjack.render(current.screen as "solo" | "ai" | "rooms" | "create");
+      if (game === "onecard") return oneCard.render(current.screen as "ai" | "rooms" | "create");
+      return current.screen === "ai" ? holdemAi() : rooms.render(current.screen as "rooms" | "create");
+    };
+    return [header, playScreen(build)];
   };
 
   const render = () => {
     if (disposed) return;
-    root.replaceChildren(
-      h(
-        "main",
-        { class: "page lobby" },
-        h(
-          "header",
-          { class: "topbar" },
-          h("h1", { class: "logo", text: "돈까스 홀덤" }),
-          h(
-            "nav",
-            {},
-            me.isAdmin && h("button", { class: "ghost", text: "개발자", onclick: () => go("/admin") }),
-            h("button", { class: "ghost", text: "튜토리얼", onclick: () => go("/tutorial") }),
-            deckToggle(),
-            settingsButton("tool", () => ({ isAdmin: me.isAdmin })),
-            h("button", {
-              class: "ghost",
-              text: "로그아웃",
-              onclick: async () => {
-                await api("logout", {});
-                go("/login");
-              },
-            }),
-          ),
-        ),
-        h(
-          "section",
-          { class: "panel balance" },
-          h("div", {}, h("span", { class: "muted", text: me.nickname }), h("strong", { class: "num huge", text: chips(me.balance) })),
-          h("button", {
-            text: me.dailyAvailable ? `출석 +${chips(CHIPS.daily)}` : "출석 완료",
-            disabled: !me.dailyAvailable,
-            onclick: () => void claimDaily(),
-          }),
-        ),
-        me.maintenance && me.isAdmin && h("p", { class: "muted small", text: "점검 모드입니다. 관리자만 게임을 시작할 수 있습니다." }),
-        tutorialCard(),
-        playPanel(),
-        h(
-          "section",
-          { class: "panel stack" },
-          h("div", { class: "topbar" }, h("h2", { text: "보유 칩 순위" }), h("button", { class: "ghost", text: "기록·리더보드 →", onclick: () => go("/records") })),
-          board ? rankList(board.chips.slice(0, 5)) : h("p", { class: "muted", text: "불러오는 중…" }),
-        ),
-        h("button", { type: "button", text: "💬 건의 사항 보내기", onclick: () => go("/feedback") }),
-      ),
-    );
+    const list = current?.screen === "rooms";
+    root.replaceChildren(h("main", { class: `page lobby ${game ? "" : "home"} ${list ? "fill" : ""}` }, ...content()));
   };
 
   render();
-  if (prefs.mode === "room") void rooms.refresh();
-  void api<Leaderboard>("leaderboard")
-    .then((value) => {
-      board = value;
-      render();
-    })
-    .catch(() => {});
+  window.scrollTo(0, 0);
+  if (current?.screen === "rooms") {
+    if (game === "holdem") void rooms.refresh();
+    if (game === "onecard") void oneCard.refresh();
+    if (game === "blackjack") void blackjack.refresh("rooms");
+  }
+  if (game === "blackjack" && current?.screen === "solo") void blackjack.refresh("solo");
 
-  // 방금 테이블에서 나온 경우 칩 반환이 조금 늦을 수 있어 다시 확인한다
+  // 방금 게임에서 나온 경우 칩 반환이 조금 늦을 수 있어 다시 확인한다
   let rechecks = 60;
   let recheckTimer = 0;
   const recheck = () => {
-    if (!me.seat || rechecks-- <= 0) return;
+    if (disposed || !resumeTarget(me) || rechecks-- <= 0) return;
     recheckTimer = window.setTimeout(async () => {
       me = await api<MeInfo>("me").catch(() => me);
       render();
@@ -347,11 +415,7 @@ export const lobbyView: View = async (root) => {
   return () => {
     disposed = true;
     job.dispose();
+    blackjack.dispose();
     clearTimeout(recheckTimer);
   };
-};
-
-export const blindText = (level: number): string => {
-  const { sb, bb } = BLIND_LEVELS[level]!;
-  return `${sb}/${bb}`;
 };
