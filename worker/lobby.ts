@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import {
-  BLACKJACK_MOVES, blackjackPayout, canDouble, dealBlackjack, handValue, isBet, playBlackjack,
+  activeHand, BLACKJACK_MOVES, blackjackMoves, blackjackPayout, blackjackStake, dealBlackjack, handBets, handValue, isBet, payoutOf,
+  playBlackjack, upgradeBlackjack,
   type BlackjackMove, type BlackjackState,
 } from "../shared/blackjack.ts";
 import { fullDeck, shuffle } from "../shared/cards.ts";
@@ -67,18 +68,26 @@ type SoloState = BlackjackState & { lastAt?: number; playedMs?: number };
 
 /** 덱과 뒷면 카드를 뺀 화면용 값 */
 function blackjackView(id: string, version: number, state: BlackjackState, balance: number): BlackjackView {
-  const dealer = state.outcome === null ? state.dealer.slice(0, 1) : state.dealer;
+  const over = state.phase === "over";
+  const dealer = over ? state.dealer : state.dealer.slice(0, 1);
   return {
     id,
     version,
-    bet: state.bet,
-    player: state.player,
+    phase: state.phase,
+    bet: handBets(state.hands),
+    hands: state.hands.map((h) => ({
+      cards: h.cards,
+      total: handValue(h.cards).total,
+      bet: h.bet,
+      outcome: h.outcome,
+      payout: over ? payoutOf(h.bet, h.outcome) : 0,
+    })),
+    active: state.phase === "playing" ? activeHand(state.hands) : null,
+    insurance: state.insurance,
     dealer,
-    playerTotal: handValue(state.player).total,
     dealerTotal: handValue(dealer).total,
-    outcome: state.outcome,
     payout: blackjackPayout(state),
-    canDouble: canDouble(state) && balance >= state.bet,
+    moves: blackjackMoves(state, balance),
   };
 }
 
@@ -418,16 +427,16 @@ export class Lobby extends DurableObject<Env> {
   blackjack(userId: number): { game: BlackjackView | null } {
     const row = this.blackjackRow(userId);
     if (!row) return { game: null };
-    const state = JSON.parse(row.state) as BlackjackState;
+    const state = upgradeBlackjack(JSON.parse(row.state) as BlackjackState);
     return { game: blackjackView(row.game_id, row.version, state, this.user(userId)!.balance) };
   }
 
   /** 진행 중이면 저장하고, 끝났으면 지급하고 지운다. transaction 안에서 부른다 */
   private storeBlackjack(userId: number, id: string, version: number, state: SoloState): void {
-    if (state.outcome === null) {
+    if (state.phase !== "over") {
       this.sql.exec(
         "INSERT OR REPLACE INTO blackjack_games (user_id, game_id, version, bet, state) VALUES (?, ?, ?, ?, ?)",
-        userId, id, version, state.bet, JSON.stringify(state),
+        userId, id, version, blackjackStake(state), JSON.stringify(state),
       );
       return;
     }
@@ -463,12 +472,17 @@ export class Lobby extends DurableObject<Env> {
     if (problem) return fail(409, problem);
     const row = this.blackjackRow(userId);
     if (!row || row.game_id !== id || row.version !== version) return fail(409, "이미 처리됐거나 끝난 판입니다");
-    const state = JSON.parse(row.state) as SoloState;
-    if (move === "double" && this.user(userId)!.balance < state.bet) return fail(409, "잔고가 부족합니다");
+    const state = upgradeBlackjack(JSON.parse(row.state) as SoloState);
+    // 잔고가 모자라면 더블·스플릿·인슈어런스는 목록에 없다
+    if (!blackjackMoves(state, this.user(userId)!.balance).includes(move as BlackjackMove)) {
+      return fail(409, "지금은 할 수 없는 행동입니다");
+    }
     const next = playBlackjack(state, move as BlackjackMove);
     if (!next) return fail(409, "지금은 할 수 없는 행동입니다");
     this.ctx.storage.transactionSync(() => {
-      if (next.bet > state.bet) this.moveChips(userId, state.bet - next.bet, "blackjack-double");
+      // 더블·스플릿·인슈어런스로 더 건 칩
+      const extra = blackjackStake(next) - blackjackStake(state);
+      if (extra > 0) this.moveChips(userId, -extra, `blackjack-${move as BlackjackMove}`);
       const now = Date.now();
       const waited = Math.min(PLAY_STATS.soloIdleCapMs, now - (state.lastAt ?? now));
       this.storeBlackjack(userId, row.game_id, row.version + 1, { ...next, lastAt: now, playedMs: (state.playedMs ?? 0) + waited });
@@ -1052,7 +1066,7 @@ export class Lobby extends DurableObject<Env> {
           rows: [
             ["시작 칩 / 출석 칩", `${num(CHIPS.start)} / ${num(CHIPS.daily)}`],
             ["원카드", `참가 ${ONECARD.stakes.map(num).join("/")}, ${ONECARD.minPlayers}~${ONECARD.maxPlayers}명`],
-            ["블랙잭", `베팅 ${num(BLACKJACK.minBet)}~${num(BLACKJACK.maxBet)}, 블랙잭 3:2, 딜러는 ${BLACKJACK.dealerStandsOn}부터 멈춤`],
+            ["블랙잭", `베팅 ${num(BLACKJACK.minBet)}~${num(BLACKJACK.maxBet)}, 블랙잭 3:2, 딜러는 ${BLACKJACK.dealerStandsOn}부터 멈춤, 스플릿 최대 ${BLACKJACK.maxHands}핸드, 인슈어런스 2:1, 서렌더 절반 반환`],
             ["알바", `청소 1번에 ${num(JOB.reward)} (횟수 제한 없음, 최소 ${sec(JOB.minMs)})`],
             ["로그인 유지", `${AUTH.sessionMs / 86_400_000}일`],
             ["로그인 잠금", `${AUTH.loginMaxFailures}회 실패 시 ${AUTH.loginLockMs / 60_000}분`],

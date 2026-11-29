@@ -1,8 +1,8 @@
 /** 게임 수치는 전부 이 파일에 모은다. */
 
 /** 클라이언트 빌드에 박히는 버전. 서버의 MIN_CLIENT_VERSION보다 낮으면 새로고침을 유도한다. */
-export const CLIENT_VERSION = 4;
-export const MIN_CLIENT_VERSION = 4;
+export const CLIENT_VERSION = 5;
+export const MIN_CLIENT_VERSION = 5;
 
 export const MAX_SEATS = 6;
 
@@ -86,6 +86,8 @@ export const BLACKJACK = {
   betStep: 10,
   /** 딜러는 이 값부터 멈춘다 (A를 11로 센 17에서도 멈춤) */
   dealerStandsOn: 17,
+  /** 스플릿으로 만들 수 있는 핸드 수 */
+  maxHands: 4,
 } as const;
 
 /** 블랙잭 테이블(AI 모드·방). 베팅 범위와 딜러 규칙은 BLACKJACK을 따른다 */

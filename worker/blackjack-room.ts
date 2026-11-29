@@ -2,7 +2,11 @@
  * 블랙잭 테이블 운영(베팅, 차례, 딜러, 이탈, AI). 같은 딜러를 상대하고 칩은 각자 정산한다.
  * Cloudflare에 의존하지 않는다. 저장·전송·알람은 game-table.ts가 담당한다.
  */
-import { chooseDealerGameMove, compareHands, handValue, isBet, isNatural, payoutOf, type BlackjackMove, type BlackjackOutcome } from "../shared/blackjack.ts";
+import {
+  activeHand, applyHandMove, BLACKJACK_MOVES, chooseDealerGameMove, handBets, handMoves, handValue, insuranceCost, insuranceMoves,
+  insuranceReturn, isBet, isNatural, needsDealer, newHand, offersInsurance, payoutOf, settleHand,
+  type BlackjackHand, type BlackjackMove, type BlackjackOutcome, type BlackjackPlayMove,
+} from "../shared/blackjack.ts";
 import { fullDeck, shuffle, type Card, type RandomInt } from "../shared/cards.ts";
 import type { BlackjackTableView, CloseReason, GameTableMode } from "../shared/protocol.ts";
 import { BLACKJACK, BLACKJACK_TABLE, BOT, TIMING } from "../shared/rules.ts";
@@ -22,11 +26,12 @@ export interface BlackjackSeat {
   missed: number;
   /** 이번 판이 끝나면 내보낸다. 그때까지는 자동으로 스탠드 */
   leaving: CloseReason | null;
-  /** 이번 판에 건 칩. 0이면 이번 판에 참여하지 않는다 */
+  /** 처음에 건 칩. 0이면 이번 판에 참여하지 않는다 */
   bet: number;
-  hand: Card[];
-  done: boolean;
-  outcome: BlackjackOutcome | null;
+  /** 나눠 주기 전에는 비어 있고, 스플릿하면 늘어난다 */
+  hands: BlackjackHand[];
+  /** 인슈어런스에 건 칩. null이면 아직 정하지 않음 */
+  insurance: number | null;
   payout: number;
 }
 
@@ -46,7 +51,7 @@ export interface BlackjackRoomState {
   title: string;
   botCount: number;
   seats: BlackjackSeat[];
-  phase: "betting" | "playing" | "result";
+  phase: "betting" | "insurance" | "playing" | "result";
   dealer: Card[];
   deck: Card[];
   turn: number | null;
@@ -104,11 +109,28 @@ const newSeat = (fields: Pick<BlackjackSeat, "userId" | "seatId" | "name" | "sta
   missed: 0,
   leaving: null,
   bet: 0,
-  hand: [],
-  done: false,
-  outcome: null,
+  hands: [],
+  insurance: 0,
   payout: 0,
 });
+
+/** 이번 판에 테이블 칩에서 나간 합 (더블·스플릿·인슈어런스 포함) */
+const stakeOf = (seat: BlackjackSeat): number => (seat.hands.length ? handBets(seat.hands) : seat.bet) + (seat.insurance ?? 0);
+
+/** 스플릿이 없던 때 저장한 방 상태를 지금 형태로 바꾼다 */
+function upgradeSeats(state: BlackjackRoomState): void {
+  type OldSeat = { hand?: Card[]; done?: boolean; outcome?: BlackjackOutcome | null };
+  for (const seat of state.seats as (BlackjackSeat & OldSeat)[]) {
+    if (seat.hands) continue;
+    const cards = seat.hand ?? [];
+    // 예전에는 더블하면 seat.bet이 두 배가 됐다. 한 핸드이므로 그대로 그 핸드의 베팅이다
+    seat.hands = cards.length ? [{ cards, bet: seat.bet, done: seat.done ?? false, split: false, outcome: seat.outcome ?? null }] : [];
+    seat.insurance = 0;
+    delete seat.hand;
+    delete seat.done;
+    delete seat.outcome;
+  }
+}
 
 export class BlackjackRoom implements GameRoom<BlackjackRoomState> {
   state: BlackjackRoomState;
@@ -116,6 +138,7 @@ export class BlackjackRoom implements GameRoom<BlackjackRoomState> {
   private out: GameOutput = { changed: false, kicked: [] };
 
   constructor(state: BlackjackRoomState, deps: BlackjackDeps) {
+    upgradeSeats(state);
     this.state = state;
     this.deps = deps;
   }
@@ -230,14 +253,15 @@ export class BlackjackRoom implements GameRoom<BlackjackRoomState> {
     const index = this.indexOf(userId);
     const seat = state.seats[index];
     if (state.closed || !seat || seat.leaving) return;
-    if (state.phase === "playing" && seat.bet > 0) {
-      // 건 칩은 판에 남는다. 남은 차례는 스탠드로 처리하고 판이 끝나면 정산해 돌려준다
+    if ((state.phase === "playing" || state.phase === "insurance") && seat.bet > 0) {
+      // 건 칩은 판에 남는다. 인슈어런스는 들지 않고 남은 핸드는 스탠드로 처리하며, 판이 끝나면 정산해 돌려준다
       seat.leaving = reason;
       seat.connected = false;
       seat.disconnectedAt = null;
       this.out.kicked.push({ userId, reason });
       this.out.changed = true;
-      if (state.turn === index) this.stand(index);
+      if (state.phase === "insurance") this.decideInsurance(index, false);
+      else if (state.turn === index) this.forfeit(index);
       return;
     }
     this.removeSeat(index, reason);
@@ -258,7 +282,7 @@ export class BlackjackRoom implements GameRoom<BlackjackRoomState> {
     for (let i = state.seats.length - 1; i >= 0; i--) {
       const seat = state.seats[i]!;
       if (seat.userId === null) continue;
-      const chips = seat.stack + (state.phase === "result" ? 0 : seat.bet);
+      const chips = seat.stack + (state.phase === "result" ? 0 : stakeOf(seat));
       state.outbox.push({ type: "cashout", seatId: seat.seatId!, chips });
       if (!seat.leaving) this.out.kicked.push({ userId: seat.userId, reason });
       state.seats.splice(i, 1);
@@ -279,7 +303,7 @@ export class BlackjackRoom implements GameRoom<BlackjackRoomState> {
     state.roundTurns = 0;
     state.idleAt = this.now + BLACKJACK_TABLE.idleMs;
     for (const seat of state.seats) {
-      Object.assign(seat, { hand: [], done: false, outcome: null, payout: 0, bet: 0 });
+      Object.assign(seat, { hands: [], insurance: 0, payout: 0, bet: 0 });
       if (seat.userId === null) {
         seat.bet = BLACKJACK_TABLE.botBets[this.deps.randomInt(BLACKJACK_TABLE.botBets.length)]!;
       }
@@ -330,26 +354,72 @@ export class BlackjackRoom implements GameRoom<BlackjackRoomState> {
     state.deck = shuffle(fullDeck(), this.deps.randomInt);
     state.phase = "playing";
     state.idleAt = null;
-    state.dealer = [state.deck.shift()!, state.deck.shift()!];
+    state.dealer = [this.draw(), this.draw()];
     for (const seat of state.seats) {
-      if (!seat.bet) continue;
-      seat.hand = [state.deck.shift()!, state.deck.shift()!];
-      seat.done = isNatural(seat.hand);
+      if (seat.bet) seat.hands = [newHand([this.draw(), this.draw()], seat.bet)];
     }
     state.version++;
     this.out.changed = true;
-    // 딜러의 블랙잭은 받자마자 확인한다
-    if (isNatural(state.dealer)) return this.settle();
+    if (!offersInsurance(state.dealer[0]!)) return this.peek();
+
+    state.phase = "insurance";
+    state.deadline = this.now + BLACKJACK_TABLE.turnMs;
+    // AI는 들지 않는다. 이미 나가기로 한 사람도 마찬가지다
+    for (const seat of state.seats) if (seat.bet) seat.insurance = seat.userId === null ? 0 : null;
+  }
+
+  /** 여러 명이 여러 번 나누면 한 벌이 모자랄 수 있다. 그때는 새로 섞은 한 벌을 이어 쓴다 */
+  private draw(): Card {
+    const { state } = this;
+    if (!state.deck.length) state.deck = shuffle(fullDeck(), this.deps.randomInt);
+    return state.deck.shift()!;
+  }
+
+  // ───────── 인슈어런스 ─────────
+
+  /** 차례 없이 각자 정한다. 모두 정하면 딜러의 블랙잭을 확인한다 */
+  private decideInsurance(index: number, insure: boolean): void {
+    const { state } = this;
+    const seat = state.seats[index]!;
+    if (seat.insurance !== null) return;
+    const cost = insure ? insuranceCost(seat.bet) : 0;
+    seat.stack -= cost;
+    seat.insurance = cost;
+    this.countTurn(index);
+    this.out.changed = true;
+    this.maybePeek();
+  }
+
+  private maybePeek(): void {
+    const { state } = this;
+    if (state.phase !== "insurance" || state.seats.some((s) => s.insurance === null)) return;
+    state.phase = "playing";
+    state.deadline = null;
+    // 정하는 동안에는 올리지 않는다. 올리면 동시에 보낸 다른 사람의 결정이 거절된다
+    state.version++;
+    this.peek();
+  }
+
+  private insuranceTimeout(): void {
+    const waiting = this.state.seats.filter((s) => s.insurance === null);
+    for (const seat of waiting) this.decideInsurance(this.state.seats.indexOf(seat), false);
+  }
+
+  // ───────── 차례 ─────────
+
+  /** 딜러의 블랙잭은 아무도 행동하기 전에 확인한다 */
+  private peek(): void {
+    if (isNatural(this.state.dealer)) return this.settle();
     this.advance(-1);
   }
 
   /** from 다음에서 아직 할 일이 있는 자리로. 없으면 딜러 차례 */
   private advance(from: number): void {
     const { state } = this;
-    const next = state.seats.findIndex((s, i) => i > from && s.bet > 0 && !s.done);
+    const next = state.seats.findIndex((s, i) => i > from && activeHand(s.hands) >= 0);
     if (next < 0) return this.dealerPlay();
     state.turn = next;
-    if (state.seats[next]!.leaving) return this.stand(next);
+    if (state.seats[next]!.leaving) return this.forfeit(next);
     this.beginTurn();
   }
 
@@ -364,54 +434,58 @@ export class BlackjackRoom implements GameRoom<BlackjackRoomState> {
     if (this.state.seats[index]!.userId !== null) this.state.roundTurns++;
   }
 
-  private stand(index: number): void {
+  /** 나가는 사람의 남은 핸드는 모두 스탠드 */
+  private forfeit(index: number): void {
+    const seat = this.state.seats[index]!;
     this.countTurn(index);
-    this.state.seats[index]!.done = true;
+    seat.hands = seat.hands.map((h) => ({ ...h, done: true }));
     this.state.version++;
     this.out.changed = true;
     this.advance(index);
   }
 
-  private apply(index: number, move: BlackjackMove): void {
-    const { state } = this;
-    const seat = state.seats[index]!;
-    if (move === "stand") return this.stand(index);
-    this.countTurn(index);
-    if (move === "double") {
-      if (seat.userId !== null) seat.stack -= seat.bet;
-      seat.bet *= 2;
-    }
-    seat.hand.push(state.deck.shift()!);
-    state.version++;
-    this.out.changed = true;
-    if (move === "double" || handValue(seat.hand).total >= 21) {
-      seat.done = true;
-      return this.advance(index);
-    }
-    this.beginTurn();
+  /** 차례인 핸드에서 할 수 있는 행동. AI는 칩을 쓰지 않아 제한이 없다 */
+  private movesFor(seat: BlackjackSeat): BlackjackPlayMove[] {
+    return handMoves(seat.hands, activeHand(seat.hands), seat.userId === null ? Number.POSITIVE_INFINITY : seat.stack);
   }
 
-  private canDouble(seat: BlackjackSeat): boolean {
-    return seat.hand.length === 2 && (seat.userId === null || seat.stack >= seat.bet);
+  private apply(index: number, move: BlackjackPlayMove): void {
+    const seat = this.state.seats[index]!;
+    this.countTurn(index);
+    const before = handBets(seat.hands);
+    seat.hands = applyHandMove(seat.hands, activeHand(seat.hands), move, () => this.draw());
+    if (seat.userId !== null) seat.stack -= handBets(seat.hands) - before;
+    this.state.version++;
+    this.out.changed = true;
+    // 할 핸드가 남아 있으면 같은 사람의 차례가 이어진다
+    if (activeHand(seat.hands) < 0) return this.advance(index);
+    this.beginTurn();
   }
 
   act(userId: number, version: unknown, move: unknown): string | null {
     const { state } = this;
     const index = this.indexOf(userId);
-    if (state.closed || state.phase !== "playing" || index < 0 || state.turn !== index || version !== state.version) {
-      return "지금은 할 수 없습니다";
+    const seat = state.seats[index];
+    if (state.closed || !seat || version !== state.version) return "지금은 할 수 없습니다";
+    if (!BLACKJACK_MOVES.includes(move as BlackjackMove)) return "잘못된 행동입니다";
+    if (state.phase === "insurance") {
+      if (seat.insurance !== null) return "지금은 할 수 없습니다";
+      if (!insuranceMoves(seat.bet, seat.stack).includes(move as BlackjackMove)) return "지금은 할 수 없는 행동입니다";
+      this.decideInsurance(index, move === "insure");
+      return null;
     }
-    if (move !== "hit" && move !== "stand" && move !== "double") return "잘못된 행동입니다";
-    if (move === "double" && !this.canDouble(state.seats[index]!)) return "더블할 수 없습니다";
-    this.apply(index, move);
+    if (state.phase !== "playing" || state.turn !== index) return "지금은 할 수 없습니다";
+    const allowed = this.movesFor(seat).find((m) => m === move);
+    if (!allowed) return "지금은 할 수 없는 행동입니다";
+    this.apply(index, allowed);
     return null;
   }
 
   private dealerPlay(): void {
     const { state } = this;
-    // 모두 넘쳤거나 블랙잭이면 딜러는 더 뽑지 않는다
-    const contested = state.seats.some((s) => s.bet > 0 && handValue(s.hand).total <= 21 && !isNatural(s.hand));
-    while (contested && handValue(state.dealer).total < BLACKJACK.dealerStandsOn) state.dealer.push(state.deck.shift()!);
+    // 모두 넘쳤거나 블랙잭이거나 서렌더면 딜러는 더 뽑지 않는다
+    const contested = state.seats.some((s) => needsDealer(s.hands));
+    while (contested && handValue(state.dealer).total < BLACKJACK.dealerStandsOn) state.dealer.push(this.draw());
     this.settle();
   }
 
@@ -422,9 +496,8 @@ export class BlackjackRoom implements GameRoom<BlackjackRoomState> {
     state.nextRoundAt = this.now + BLACKJACK_TABLE.resultMs;
     for (const seat of state.seats) {
       if (!seat.bet) continue;
-      seat.done = true;
-      seat.outcome = compareHands(seat.hand, state.dealer);
-      seat.payout = payoutOf(seat.bet, seat.outcome);
+      seat.hands = seat.hands.map((h) => settleHand(h, state.dealer));
+      seat.payout = seat.hands.reduce((sum, h) => sum + payoutOf(h.bet, h.outcome), insuranceReturn(seat.insurance ?? 0, state.dealer));
       if (seat.userId !== null) seat.stack += seat.payout;
     }
     // 첫 베팅부터 결과를 보는 시간까지를 참여한 사람마다 센다
@@ -480,10 +553,12 @@ export class BlackjackRoom implements GameRoom<BlackjackRoomState> {
     } else if (state.phase === "betting") {
       if (state.deadline !== null && this.now >= state.deadline) this.betTimeout();
       else if (state.deadline === null && state.idleAt !== null && this.now >= state.idleAt) this.close("sitout");
+    } else if (state.phase === "insurance") {
+      if (state.deadline !== null && this.now >= state.deadline) this.insuranceTimeout();
     } else if (state.botAt !== null && this.now >= state.botAt) {
       const seat = state.seats[state.turn!]!;
-      this.apply(state.turn!, chooseDealerGameMove(seat.hand, state.dealer[0]!, this.canDouble(seat)));
-    } else if (state.deadline !== null && this.now >= state.deadline) this.stand(state.turn!);
+      this.apply(state.turn!, chooseDealerGameMove(seat.hands[activeHand(seat.hands)]!.cards, state.dealer[0]!, this.movesFor(seat)));
+    } else if (state.deadline !== null && this.now >= state.deadline) this.apply(state.turn!, "stand");
   }
 
   // ───────── 화면 ─────────
@@ -501,7 +576,7 @@ export class BlackjackRoom implements GameRoom<BlackjackRoomState> {
     const me = this.indexOf(userId);
     const mine = state.seats[me];
     if (!mine) return null;
-    const hidden = state.phase === "playing";
+    const hidden = state.phase === "playing" || state.phase === "insurance";
     const dealer = hidden ? state.dealer.slice(0, 1) : state.dealer;
     return {
       tableId: state.id,
@@ -518,17 +593,28 @@ export class BlackjackRoom implements GameRoom<BlackjackRoomState> {
         isBot: s.userId === null,
         connected: s.connected,
         stack: s.userId === null ? null : s.stack,
-        bet: s.bet,
-        hand: s.hand.slice(),
-        total: handValue(s.hand).total,
-        outcome: s.outcome,
+        bet: s.hands.length ? handBets(s.hands) : s.bet,
+        hands: s.hands.map((hand) => ({
+          cards: hand.cards.slice(),
+          total: handValue(hand.cards).total,
+          bet: hand.bet,
+          outcome: hand.outcome,
+          payout: state.phase === "result" ? payoutOf(hand.bet, hand.outcome) : 0,
+        })),
+        active: activeHand(s.hands) < 0 ? null : activeHand(s.hands),
+        insurance: s.insurance,
         payout: s.payout,
       })),
       turn: state.turn,
       you: {
         seat: me,
         stack: mine.stack,
-        canDouble: hidden && state.turn === me && this.canDouble(mine),
+        moves:
+          state.phase === "insurance" && mine.insurance === null
+            ? insuranceMoves(mine.bet, mine.stack)
+            : state.phase === "playing" && state.turn === me
+              ? this.movesFor(mine)
+              : [],
       },
       deadline: state.deadline,
       serverNow: this.now,

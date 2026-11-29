@@ -2,10 +2,11 @@
  * 블랙잭. 카드와 칩 계산은 전부 서버가 하고, 화면은 받은 값만 그린다.
  * 로비가 다시 그려져도 상태가 유지되도록 같은 요소를 계속 쓴다.
  */
-import type { BlackjackMove, BlackjackOutcome } from "../../shared/blackjack.ts";
+import type { BlackjackMove } from "../../shared/blackjack.ts";
 import type { BlackjackView } from "../../shared/protocol.ts";
 import { BLACKJACK } from "../../shared/rules.ts";
 import { api } from "../api.ts";
+import { handList, moveButtons, netText, RESULT } from "../blackjack-ui.ts";
 import { cardBack, cardEl } from "../cards.ts";
 import { chips, h, toast } from "../dom.ts";
 import { play } from "../sound.ts";
@@ -13,12 +14,24 @@ import { play } from "../sound.ts";
 const BET_KEY = "blackjackBet";
 const BET_CHOICES = [10, 100, 500, BLACKJACK.maxBet];
 
-const RESULT: Record<BlackjackOutcome, string> = { blackjack: "블랙잭!", win: "승리", push: "무승부", lose: "패배" };
+/** 인슈어런스까지 합친 이번 판의 손익 */
+const netOf = (game: BlackjackView): number => game.payout - game.bet - game.insurance;
 
 function resultText(game: BlackjackView): string {
-  const net = game.payout - game.bet;
-  const money = net > 0 ? ` +${chips(net)}` : net < 0 ? ` ${chips(net)}` : " (건 칩 반환)";
-  return `${game.playerTotal > 21 ? "버스트 · " : ""}${RESULT[game.outcome!]}${money}`;
+  const [first] = game.hands;
+  const net = netOf(game);
+  const money = net === 0 && !game.insurance ? " (건 칩 반환)" : ` ${netText(net)}`;
+  const head =
+    game.hands.length > 1 ? `${game.hands.length}핸드 합계` : `${first!.total > 21 ? "버스트 · " : ""}${RESULT[first!.outcome!]}`;
+  const insured = game.insurance ? ` · 인슈어런스 ${game.dealerTotal === 21 && game.dealer.length === 2 ? "적중" : "실패"}` : "";
+  return `${head}${money}${insured}`;
+}
+
+function statusText(game: BlackjackView | null): string {
+  if (!game) return "21에 더 가까운 쪽이 이깁니다";
+  if (game.phase === "over") return resultText(game);
+  if (game.phase === "insurance") return "딜러 앞면이 A입니다. 인슈어런스를 들까요?";
+  return `베팅 ${chips(game.bet)}${game.insurance ? ` · 인슈어런스 ${chips(game.insurance)}` : ""}`;
 }
 
 export function createBlackjackPanel(context: { balance: () => number; changed: () => Promise<void> }) {
@@ -31,8 +44,11 @@ export function createBlackjackPanel(context: { balance: () => number; changed: 
 
   const side = (label: string, cards: HTMLElement[]) => [h("span", { class: "label", text: label }), h("div", { class: "bj-cards" }, cards)];
 
+  const inPlay = () => game !== null && game.phase !== "over";
+
   const felt = () => {
-    const playing = game !== null && game.outcome === null;
+    const playing = inPlay();
+    const label = !game ? "나" : game.hands.length > 1 ? "내 핸드" : `나 ${game.hands[0]!.total}`;
     return h(
       "div",
       { class: "bj-felt" },
@@ -40,24 +56,8 @@ export function createBlackjackPanel(context: { balance: () => number; changed: 
         game ? `딜러 ${game.dealerTotal}${playing ? " + ?" : ""}` : "딜러",
         game ? [...game.dealer.map((c) => cardEl(c)), ...(playing ? [cardBack()] : [])] : [cardBack(), cardBack()],
       ),
-      h("p", {
-        class: `bj-result ${game?.outcome ? "done" : ""}`,
-        role: "status",
-        text: !game ? "21에 더 가까운 쪽이 이깁니다" : game.outcome ? resultText(game) : `베팅 ${chips(game.bet)}`,
-      }),
-      side(game ? `나 ${game.playerTotal}` : "나", game ? game.player.map((c) => cardEl(c)) : [cardBack(), cardBack()]),
-    );
-  };
-
-  const moveButtons = () => {
-    const button = (move: BlackjackMove, text: string, disabled = false, extra = "") =>
-      h("button", { type: "button", class: `action ${extra}`, text, disabled: busy || disabled, onclick: () => void act(move) });
-    return h(
-      "div",
-      { class: "action-row" },
-      button("hit", "히트", false, "primary"),
-      button("stand", "스탠드"),
-      button("double", "더블", !game!.canDouble),
+      h("p", { class: `bj-result ${game?.phase === "over" ? "done" : ""}`, role: "status", text: statusText(game) }),
+      game ? [h("span", { class: "label", text: label }), handList(game.hands, game.active)] : side(label, [cardBack(), cardBack()]),
     );
   };
 
@@ -94,11 +94,23 @@ export function createBlackjackPanel(context: { balance: () => number; changed: 
 
   const paint = () => {
     if (!BET_CHOICES.includes(bet)) bet = BET_CHOICES[1]!;
-    const playing = game !== null && game.outcome === null;
     element.replaceChildren(
       felt(),
-      ...(playing ? [moveButtons()] : betControls()),
-      h("p", { class: "muted small", text: `블랙잭 3:2 · 딜러는 ${BLACKJACK.dealerStandsOn}부터 멈춤 · 스플릿 없음` }),
+      ...(inPlay()
+        ? [
+            moveButtons({
+              moves: game!.moves,
+              insurance: game!.phase === "insurance",
+              bet: game!.bet,
+              busy,
+              act: (move) => void act(move),
+            }),
+          ]
+        : betControls()),
+      h("p", {
+        class: "muted small",
+        text: `블랙잭 3:2 · 딜러는 ${BLACKJACK.dealerStandsOn}부터 멈춤 · 스플릿 최대 ${BLACKJACK.maxHands}핸드 · 인슈어런스 2:1`,
+      }),
     );
   };
 
@@ -108,7 +120,7 @@ export function createBlackjackPanel(context: { balance: () => number; changed: 
     try {
       const saved = (await api<{ game: BlackjackView | null }>("blackjack")).game;
       if (disposed || busy) return;
-      if (saved || game?.outcome === null) game = saved;
+      if (saved || inPlay()) game = saved;
       paint();
     } catch (error) {
       toast((error as Error).message);
@@ -122,7 +134,7 @@ export function createBlackjackPanel(context: { balance: () => number; changed: 
     let failed = false;
     try {
       game = await api<BlackjackView>(path, body);
-      play(game.outcome === "win" || game.outcome === "blackjack" ? "win" : "deal");
+      play(game.phase === "over" && netOf(game) > 0 ? "win" : "deal");
     } catch (error) {
       failed = true;
       toast((error as Error).message);

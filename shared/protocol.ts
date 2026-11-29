@@ -1,5 +1,5 @@
 /** 클라이언트와 서버가 주고받는 데이터 형태 */
-import type { BlackjackOutcome } from "./blackjack.ts";
+import type { BlackjackMove, BlackjackOutcome } from "./blackjack.ts";
 import type { Card } from "./cards.ts";
 import type { Action, ActionKind, HandEvent, LegalActions, Pot, Street } from "./engine.ts";
 
@@ -8,21 +8,37 @@ export type Difficulty = "easy" | "normal" | "hard";
 
 export const DIFFICULTIES: readonly Difficulty[] = ["easy", "normal", "hard"];
 
+export interface BlackjackHandView {
+  cards: Card[];
+  total: number;
+  /** 이 핸드에 건 칩 */
+  bet: number;
+  /** 서렌더 말고는 판이 끝나야 정해진다 */
+  outcome: BlackjackOutcome | null;
+  /** 판이 끝났을 때 이 핸드로 돌아온 칩 (건 칩 포함) */
+  payout: number;
+}
+
 /** 블랙잭 화면에 보내는 내용. 덱과 진행 중인 딜러의 뒷면 카드는 넣지 않는다 */
 export interface BlackjackView {
   id: string;
   /** 같은 요청이 두 번 처리되지 않게, 행동할 때 그대로 돌려보낸다 */
   version: number;
+  phase: "insurance" | "playing" | "over";
+  /** 모든 핸드에 건 칩 (인슈어런스 제외) */
   bet: number;
-  player: Card[];
+  hands: BlackjackHandView[];
+  /** 지금 차례인 핸드 */
+  active: number | null;
+  /** 인슈어런스에 건 칩 */
+  insurance: number;
   /** 진행 중이면 앞면 한 장뿐 */
   dealer: Card[];
-  playerTotal: number;
   dealerTotal: number;
-  outcome: BlackjackOutcome | null;
-  /** 끝난 판에서 잔고로 돌아온 칩 (건 칩 포함) */
+  /** 끝난 판에서 잔고로 돌아온 칩 (건 칩·인슈어런스 지급 포함) */
   payout: number;
-  canDouble: boolean;
+  /** 지금 할 수 있는 행동 */
+  moves: BlackjackMove[];
 }
 
 export interface MeInfo {
@@ -61,7 +77,7 @@ export interface BlackjackTableView {
   tableId: string;
   mode: GameTableMode;
   title: string;
-  phase: "betting" | "playing" | "result";
+  phase: "betting" | "insurance" | "playing" | "result";
   roundNo: number;
   version: number;
   dealer: Card[];
@@ -73,21 +89,26 @@ export interface BlackjackTableView {
     connected: boolean;
     /** 테이블 위 칩. AI는 null */
     stack: number | null;
+    /** 모든 핸드에 건 칩 (인슈어런스 제외). 0이면 이번 판에 참여하지 않는다 */
     bet: number;
-    hand: Card[];
-    total: number;
-    outcome: BlackjackOutcome | null;
+    hands: BlackjackHandView[];
+    /** 이 자리에서 다음에 행동할 핸드 */
+    active: number | null;
+    /** 인슈어런스에 건 칩. null이면 아직 정하는 중 */
+    insurance: number | null;
+    /** 끝난 판에서 돌아온 칩 (건 칩·인슈어런스 지급 포함) */
     payout: number;
   }[];
   turn: number | null;
-  you: { seat: number; stack: number; canDouble: boolean };
+  /** moves는 지금 할 수 있는 행동. 할 것이 없으면 비어 있다 */
+  you: { seat: number; stack: number; moves: BlackjackMove[] };
   deadline: number | null;
   serverNow: number;
 }
 
 export type BlackjackClientMessage =
   | { t: "bet"; roundNo: number; amount: number }
-  | { t: "act"; version: number; move: "hit" | "stand" | "double" }
+  | { t: "act"; version: number; move: BlackjackMove }
   | { t: "leave" };
 
 export type BlackjackServerMessage =

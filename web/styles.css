@@ -157,6 +157,17 @@ button.danger { border-color: #7d3434; color: #ff9a9a; }
 .bj-seats li.turn { border-color: var(--accent); box-shadow: 0 0 14px rgba(240, 160, 64, 0.35); }
 .bj-seats li.offline { opacity: 0.6; }
 .bj-seats .bj-cards { min-height: 0; gap: 3px; }
+.bj-hands { display: flex; flex-wrap: wrap; justify-content: center; align-items: flex-start; gap: 8px; max-width: 100%; }
+.bj-hands.many { --card-w: 40px; --card-h: 56px; }
+.bj-hands.many .card .index-suit { display: none; }
+.bj-hands.many .bj-cards { gap: 3px; }
+.bj-hand { display: flex; flex-direction: column; align-items: center; gap: 3px; max-width: 100%; }
+.bj-hands.many .bj-hand { padding: 5px; border: 1px solid transparent; border-radius: var(--radius); }
+.bj-hands.many .bj-hand.active { border-color: var(--accent); background: rgba(0, 0, 0, 0.25); }
+.bj-hand.won small:first-of-type { color: var(--accent); font-weight: 700; }
+.bj-seats .bj-hands { gap: 4px; --card-w: 30px; --card-h: 42px; }
+.bj-seats .bj-hands:not(.many) { --card-w: 36px; --card-h: 50px; }
+.action-row.bj-actions .action { min-width: 0; font-size: 14px; padding-inline: 2px; word-break: keep-all; }
 .bj-seats .card .index-suit { display: none; }
 .bj-seat-head { display: flex; flex-direction: column; align-items: center; max-width: 100%; }
 .bj-status { font-size: 13px; color: var(--muted); text-align: center; }
